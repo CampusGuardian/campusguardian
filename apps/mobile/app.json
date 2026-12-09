@@ -1,0 +1,39 @@
+{
+  "expo": {
+    "name": "Campus Guardian",
+    "slug": "campus-guardian",
+    "scheme": "campusguardian",
+    "version": "1.0.0",
+    "orientation": "portrait",
+    "userInterfaceStyle": "dark",
+    "plugins": [
+      "expo-router",
+      [
+        "react-native-ble-plx",
+        {
+          "isBackgroundEnabled": false,
+          "modes": [
+            "central"
+          ]
+        }
+      ]
+    ],
+    "android": {
+      "package": "com.campusguardian.mobile",
+      "permissions": [
+        "android.permission.BLUETOOTH_SCAN",
+        "android.permission.BLUETOOTH_CONNECT",
+        "android.permission.ACCESS_FINE_LOCATION"
+      ]
+    },
+    "ios": {
+      "bundleIdentifier": "com.campusguardian.mobile",
+      "infoPlist": {
+        "NSBluetoothAlwaysUsageDescription": "Campus Guardian uses Bluetooth to discover and commission the hostel monitoring gateway."
+      }
+    },
+    "experiments": {
+      "typedRoutes": true
+    }
+  }
+}
