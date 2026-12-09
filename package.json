@@ -1,0 +1,16 @@
+{
+  "name": "campusguardian",
+  "version": "1.0.0",
+  "description": "Monorepo of CampusGuardian",
+  "scripts": {
+    
+  },
+  "author": "Chinnu0",
+  "license": "ISC",
+  "dependencies": {
+
+  },
+  "devDependencies": {
+    
+  }
+}
