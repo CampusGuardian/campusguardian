@@ -16,7 +16,8 @@
             "central"
           ]
         }
-      ]
+      ],
+      "expo-secure-store"
     ],
     "android": {
       "package": "com.campusguardian.mobile",
@@ -24,7 +25,8 @@
         "android.permission.BLUETOOTH_SCAN",
         "android.permission.BLUETOOTH_CONNECT",
         "android.permission.ACCESS_FINE_LOCATION"
-      ]
+      ],
+      "usesCleartextTraffic": true
     },
     "ios": {
       "bundleIdentifier": "com.campusguardian.mobile",
