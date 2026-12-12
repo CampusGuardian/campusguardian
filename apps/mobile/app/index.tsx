@@ -24,6 +24,7 @@ import {
 const BLE_SERVICE = "7b6d0001-8a2f-4c91-a6d3-5e4f2a1b0001";
 const BLE_ID = "7b6d0002-8a2f-4c91-a6d3-5e4f2a1b0001";
 const BLE_STATE = "7b6d0003-8a2f-4c91-a6d3-5e4f2a1b0001";
+const BLE_PROVISION = "7b6d0004-8a2f-4c91-a6d3-5e4f2a1b0001";
 
 const bleManager = new BleManager();
 
@@ -132,7 +133,8 @@ export default function HomeScreen() {
 
   const [selected, setSelected] = useState<Device | null>(null);
   const [claimSecret, setClaimSecret] = useState("");
-  const [masterId, setMasterId] = useState("");
+  const [masterId, setMasterId] = useState("CG-MASTER-00001");
+  const [masterCommissioning, setMasterCommissioning] = useState(false);
 
   const [siteId, setSiteId] = useState("EXPO_SITE");
   const [siteName, setSiteName] = useState("Expo Site");
@@ -501,9 +503,7 @@ export default function HomeScreen() {
               setBleIdentity(id);
               setBleState(`Connected - ${st}`);
 
-              setMessage(
-                "BLE identity verified. This is the read-only connectivity milestone; provisioning is not enabled yet."
-              );
+              setMessage("BLE identity verified. The Master is ready for app-led commissioning.");
             } catch (e) {
               if (connected) {
                 try {
@@ -529,6 +529,48 @@ export default function HomeScreen() {
     }
   };
 
+  const commissionMaster = async () => {
+    if (!token || !bleDevice || bleIdentity !== "CG-MASTER-00001") return;
+    setMasterCommissioning(true); setError(""); setMessage("");
+    try {
+      const provision = await request("/admin/masters/provision-existing", token, {
+        method: "POST", body: JSON.stringify({
+          deviceId: "CG-MASTER-00001", siteId: "EXPO_SITE", buildingId: "BLOCK_A",
+          floorId: "FLOOR_1", locationId: "MASTER_RACK_UTILITY"
+        })
+      });
+      if (provision?.data?.alreadyActive) {
+        setMessage("Master is already ACTIVE in the backend."); await load(token); return;
+      }
+      const bundle = provision?.data?.provisioningBundle;
+      if (!bundle?.deviceKey) throw new Error("Backend did not return a one-time Master provisioning bundle");
+      if (provision?.data?.commissioningState === "UNCLAIMED") {
+        await request("/registry/devices/CG-MASTER-00001/configure", token, {
+          method: "POST", body: JSON.stringify({ locationId: "MASTER_RACK_UTILITY" })
+        });
+      }
+      const connected = await bleDevice.isConnected() ? bleDevice : await bleDevice.connect({ timeout: 10000 });
+      await connected.discoverAllServicesAndCharacteristics();
+      await connected.writeCharacteristicWithResponseForService(
+        BLE_SERVICE, BLE_PROVISION, btoa(JSON.stringify(bundle))
+      );
+      const stateChar = await connected.readCharacteristicForService(BLE_SERVICE, BLE_STATE);
+      const stateText = stateChar.value ? atob(stateChar.value) : "";
+      if (!stateText.startsWith("MASTER_KEY_INSTALLED;KEY_VERSION=1"))
+        throw new Error(`Master did not confirm credential storage: ${stateText || "empty state"}`);
+      await request("/registry/devices/CG-MASTER-00001/activate", token, {
+        method: "POST", body: JSON.stringify({})
+      });
+      setBleState(stateText);
+      setMessage("Master credential installed over BLE and Master activated in the backend. Prototype demo mode: BLE transfer is not yet protected by LE Secure Connections/device-possession proof.");
+      await load(token);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Master commissioning failed");
+      // A failed BLE transfer leaves the credential PENDING and device CONFIGURING/UNCLAIMED.
+      // Never activate the backend record unless the BLE write was acknowledged.
+    } finally { setMasterCommissioning(false); }
+  };
+
   const disconnectMaster = async () => {
     if (bleDevice) {
       try {
@@ -550,12 +592,17 @@ export default function HomeScreen() {
     setSessionStatus(null);
 
     try {
+      let oneTimeClaim = claimSecret.trim();
+      if (!oneTimeClaim) {
+        const claim = await request(`/admin/devices/${selected.deviceId}/reissue-claim`, token, {
+          method: "POST", body: JSON.stringify({})
+        });
+        oneTimeClaim = claim?.data?.claimSecret || "";
+      }
+      if (!oneTimeClaim) throw new Error("Backend did not issue a one-time node claim");
       const r = await request("/enrollment/sessions", token, {
-        method: "POST",
-        body: JSON.stringify({
-          deviceId: selected.deviceId,
-          claimSecret: claimSecret.trim(),
-          masterId: masterId.trim()
+        method: "POST", body: JSON.stringify({
+          deviceId: selected.deviceId, claimSecret: oneTimeClaim, masterId: masterId.trim() || "CG-MASTER-00001"
         })
       });
 
@@ -596,6 +643,27 @@ export default function HomeScreen() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const approveAndActivateNode = async () => {
+    if (!selected) return;
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const current = sessionStatus?.status;
+      if (current !== "PENDING_APPROVAL")
+        throw new Error("Node must first complete HMAC enrollment and reach PENDING_APPROVAL");
+      await request(`/registry/devices/${selected.deviceId}/approve`, token, {
+        method: "POST", body: JSON.stringify({ locationId: "ROOM_101", masterId: "CG-MASTER-00001" })
+      });
+      await request(`/registry/devices/${selected.deviceId}/activate`, token, {
+        method: "POST", body: JSON.stringify({})
+      });
+      setMessage("Node approved, assigned to Room 101, and activated.");
+      await load(token);
+      const latest = await request(`/enrollment/sessions/${sessionId}`, token);
+      setSessionStatus(latest.data);
+    } catch (e) { setError(e instanceof Error ? e.message : "Node approval failed"); }
+    finally { setBusy(false); }
   };
 
   const retryDispatch = async () => {
@@ -815,12 +883,11 @@ export default function HomeScreen() {
         {tab === "ble" ? (
           <>
             <Text style={s.heading}>
-              Master BLE Commissioning - Phase 1
+              Master BLE Commissioning
             </Text>
 
             <Text style={s.muted}>
-              Discover and verify the physical ESP32 Master identity.
-              This phase does not transfer credentials or enroll nodes.
+              Discover the physical ESP32 Master, register its permanent ID, and transfer its backend-issued credential over the nearby BLE connection.
             </Text>
 
             <View style={s.card}>
@@ -855,11 +922,11 @@ export default function HomeScreen() {
                   disabled={bleScanning}
                 />
               ) : (
-                <Btn
-                  label="Disconnect Master"
-                  onPress={disconnectMaster}
-                  secondary
-                />
+                <>
+                  <Btn label={masterCommissioning ? "Commissioning Master..." : "Register and commission Master"}
+                    onPress={commissionMaster} disabled={masterCommissioning || busy} />
+                  <Btn label="Disconnect Master" onPress={disconnectMaster} secondary />
+                </>
               )}
             </View>
           </>
@@ -1019,7 +1086,7 @@ export default function HomeScreen() {
               style={s.input}
               value={claimSecret}
               onChangeText={setClaimSecret}
-              placeholder="Claim secret"
+              placeholder="Claim secret (leave blank for automatic issue)"
               secureTextEntry
             />
 
@@ -1033,7 +1100,7 @@ export default function HomeScreen() {
             <Btn
               label="Start enrollment"
               onPress={startEnrollment}
-              disabled={busy || !selected || !claimSecret.trim() || !masterId.trim()}
+              disabled={busy || !selected || !masterId.trim()}
             />
 
             {sessionId ? (
@@ -1053,6 +1120,9 @@ export default function HomeScreen() {
                   disabled={busy}
                   secondary
                 />
+                {sessionStatus?.status === "PENDING_APPROVAL" ? (
+                  <Btn label="Approve and activate in Room 101" onPress={approveAndActivateNode} disabled={busy} />
+                ) : null}
 
                 <Btn
                   label="Retry challenge dispatch"
