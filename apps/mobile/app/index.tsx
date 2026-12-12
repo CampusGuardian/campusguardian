@@ -1,5 +1,5 @@
 
-import React, { useCallback, useEffect, useMemo, useState } from "react";
+import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
   Alert,
@@ -26,20 +26,6 @@ const BLE_SERVICE = "7b6d0001-8a2f-4c91-a6d3-5e4f2a1b0001";
 const BLE_ID = "7b6d0002-8a2f-4c91-a6d3-5e4f2a1b0001";
 const BLE_STATE = "7b6d0003-8a2f-4c91-a6d3-5e4f2a1b0001";
 const BLE_PROVISION = "7b6d0004-8a2f-4c91-a6d3-5e4f2a1b0001";
-
-// Send a provisioning bundle as ordered BLE writes. 160 Base64 characters plus
-// the small frame header fits comfortably inside the negotiated MTU 247.
-async function writeProvisioningBundleInChunks(device: BlePeripheral, bundle: unknown) {
-  const encoded = btoa(JSON.stringify(bundle));
-  const chunkSize = 160;
-  const count = Math.ceil(encoded.length / chunkSize);
-  if (count < 1 || count > 32) throw new Error("Provisioning bundle exceeds BLE transfer limit");
-  for (let index = 0; index < count; index++) {
-    const fragment = encoded.slice(index * chunkSize, (index + 1) * chunkSize);
-    const frame = `CGP1|${index}|${count}|${fragment}`;
-    await device.writeCharacteristicWithResponseForService(BLE_SERVICE, BLE_PROVISION, btoa(frame));
-  }
-}
 
 const bleManager = new BleManager();
 
@@ -68,22 +54,45 @@ type Device = {
   masterId?: string | null;
   locationId?: string | null;
   lastSeen?: string;
+  siteId?: string;
+  buildingId?: string;
+  floorId?: string;
 };
 
-function hardwareLabel(value?: string | null): string {
-  const normalized = String(value || "").trim().toUpperCase().replace(/[\\s-]+/g, "_");
-  if (["ESP32_C3", "ESP32C3", "C3", "ESP32_C3_SUPERMINI", "ESP32C3SUPERMINI"].includes(normalized)) return "ESP32-C3 SuperMini";
-  if (["ESP32", "ESP32_DEVKIT_V1", "ESP32DEVKITV1"].includes(normalized)) return "ESP32 DevKit V1";
-  if (["ESP8266", "ESP8266_NODEMCU", "NODEMCU", "ESP8266EX"].includes(normalized)) return "ESP8266 NodeMCU";
-  if (!normalized || normalized === "UNKNOWN") return "Hardware unknown";
-  return String(value);
-}
+type TelemetrySnapshot = {
+  latestTelemetry?: {
+    channel1?: number | null;
+    channel2?: number | null;
+    channel3?: number | null;
+    values?: number[];
+    packetType?: string;
+    sequence?: number;
+    bootCounter?: number;
+    receivedAt?: string;
+    serverReceivedAt?: string;
+  } | null;
+  status?: string;
+  lastSeen?: string;
+  latestRuntimeFrame?: { packetType?: string; sequence?: number; receivedAt?: string };
+};
+
+type Incident = {
+  incidentId: string; title: string; description?: string; category?: string;
+  severity?: string; status?: string; locationId?: string; deviceId?: string;
+  createdAt?: string; isSimulated?: boolean;
+};
+
+type MaintenanceTicket = {
+  ticketId: string; title: string; description?: string; priority?: string;
+  status?: string; locationId?: string; dueAt?: string; createdAt?: string;
+};
 
 type Location = {
   locationId: string;
   name: string;
   type: string;
   parentLocationId?: string | null;
+  siteId?: string;
 };
 
 async function request(
@@ -94,6 +103,8 @@ async function request(
   const headers: Record<string, string> = {
     "Content-Type": "application/json",
     "x-client-type": "mobile",
+    "Cache-Control": "no-store, no-cache, max-age=0",
+    "Pragma": "no-cache",
     ...((init.headers || {}) as Record<string, string>)
   };
 
@@ -101,7 +112,19 @@ async function request(
     headers.Authorization = `Bearer ${token}`;
   }
 
-  const r = await fetch(`${API}${path}`, { ...init, headers });
+  const method = (init.method || "GET").toUpperCase();
+  const separator = path.includes("?") ? "&" : "?";
+  const url = `${API}${path}${method === "GET" ? `${separator}_fresh=${Date.now()}` : ""}`;
+  let r = await fetch(url, { ...init, cache: method === "GET" ? "no-store" : init.cache, headers });
+  if (r.status === 304) {
+    const retryHeaders = { ...headers };
+    Object.keys(retryHeaders).forEach(key => {
+      if (["if-none-match", "if-modified-since"].includes(key.toLowerCase())) delete retryHeaders[key];
+    });
+    r = await fetch(`${url}${url.includes("?") ? "&" : "?"}_retry=${Date.now()}`, {
+      ...init, cache: "no-store", headers: retryHeaders
+    });
+  }
   const body = await r.json().catch(() => ({}));
 
   if (!r.ok) {
@@ -153,19 +176,27 @@ export default function HomeScreen() {
   const [user, setUser] = useState<User | null>(null);
 
   const [devices, setDevices] = useState<Device[]>([]);
+  const devicesRef = useRef<Device[]>([]);
   const [locations, setLocations] = useState<Location[]>([]);
+  const [telemetryByDevice, setTelemetryByDevice] = useState<Record<string, TelemetrySnapshot>>({});
+  const [historyByDevice, setHistoryByDevice] = useState<Record<string, any[]>>({});
+  const [incidents, setIncidents] = useState<Incident[]>([]);
+  const [tickets, setTickets] = useState<MaintenanceTicket[]>([]);
+  const [monitorDeviceId, setMonitorDeviceId] = useState("");
+  const [opsUpdatedAt, setOpsUpdatedAt] = useState("");
+  const [reportTitle, setReportTitle] = useState("");
+  const [reportDescription, setReportDescription] = useState("");
+  const [reportCategory, setReportCategory] = useState<"WATER" | "ENVIRONMENT" | "DEVICE" | "ELECTRICAL" | "GENERAL">("GENERAL");
+  const [reportSeverity, setReportSeverity] = useState<"CRITICAL" | "HIGH" | "WARNING" | "INFO">("WARNING");
+  const [reportLocationId, setReportLocationId] = useState("");
 
   const [selected, setSelected] = useState<Device | null>(null);
-  const [latestDeviceTelemetry, setLatestDeviceTelemetry] = useState<any>(null);
-  const [deviceTelemetryHistory, setDeviceTelemetryHistory] = useState<any[]>([]);
   const [claimSecret, setClaimSecret] = useState("");
   const [manualDeviceId, setManualDeviceId] = useState("");
-  const [originalDeviceKey, setOriginalDeviceKey] = useState("");
   const [masterId, setMasterId] = useState("CG-MASTER-00001");
   const [masterCommissioning, setMasterCommissioning] = useState(false);
   const [nodeProfile, setNodeProfile] = useState<"ROOM" | "WATER">("ROOM");
   const [selectedLocationId, setSelectedLocationId] = useState("");
-  const [locationNameDrafts, setLocationNameDrafts] = useState<Record<string, string>>({});
 
   const [siteId, setSiteId] = useState("EXPO_SITE");
   const [siteName, setSiteName] = useState("Expo Site");
@@ -201,23 +232,49 @@ export default function HomeScreen() {
   const [bleState, setBleState] = useState("Not connected");
 
   const [tab, setTab] = useState<
-    "devices" | "locations" | "enroll" | "edit" | "ble"
-  >("devices");
+    "overview" | "monitor" | "alerts" | "report" | "maintenance" | "devices" | "locations" | "enroll" | "ble"
+  >("overview");
 
   const [busy, setBusy] = useState(false);
   const [refreshing, setRefreshing] = useState(false);
   const [error, setError] = useState("");
   const [message, setMessage] = useState("");
 
+  const loadOperational = useCallback(async (t: string, knownDevices?: Device[]) => {
+    const currentDevices = knownDevices || devicesRef.current;
+    const activeDevices = currentDevices.filter(d => d.commissioningState === "ACTIVE");
+    const [incidentResult, ticketResult, telemetryResults] = await Promise.all([
+      request("/incidents?limit=50", t).catch(() => ({ data: [] })),
+      request("/maintenance/tickets?limit=50", t).catch(() => ({ data: [] })),
+      Promise.all(activeDevices.map(async d => {
+        const [latest, history] = await Promise.all([
+          request(`/devices/${encodeURIComponent(d.deviceId)}/telemetry/latest`, t).catch(() => null),
+          request(`/devices/${encodeURIComponent(d.deviceId)}/telemetry?limit=20`, t).catch(() => null)
+        ]);
+        return { deviceId: d.deviceId, latest: latest?.data || null, history: Array.isArray(history?.data) ? history.data : null };
+      }))
+    ]);
+    setIncidents(Array.isArray(incidentResult?.data) ? incidentResult.data : []);
+    setTickets(Array.isArray(ticketResult?.data) ? ticketResult.data : []);
+    const freshTelemetry = Object.fromEntries(telemetryResults.filter(x => x.latest).map(x => [x.deviceId, x.latest]));
+    const freshHistory = Object.fromEntries(telemetryResults.filter(x => x.history !== null).map(x => [x.deviceId, x.history]));
+    setTelemetryByDevice(previous => ({ ...previous, ...freshTelemetry }));
+    setHistoryByDevice(previous => ({ ...previous, ...freshHistory }));
+    setMonitorDeviceId(current => current || activeDevices[0]?.deviceId || "");
+    setOpsUpdatedAt(new Date().toISOString());
+  }, []);
+
   const load = useCallback(async (t: string) => {
     const [d, l] = await Promise.all([
       request("/registry/devices", t),
       request("/registry/locations", t)
     ]);
-
-    setDevices(Array.isArray(d?.data) ? d.data : []);
+    const nextDevices = Array.isArray(d?.data) ? d.data : [];
+    devicesRef.current = nextDevices;
+    setDevices(nextDevices);
     setLocations(Array.isArray(l?.data) ? l.data : []);
-  }, []);
+    await loadOperational(t, nextDevices);
+  }, [loadOperational]);
 
   const restore = useCallback(async () => {
     const t = await SecureStore.getItemAsync(ACCESS_KEY);
@@ -243,6 +300,14 @@ export default function HomeScreen() {
       bleManager.destroy();
     };
   }, [restore]);
+
+  useEffect(() => {
+    if (!token) return;
+    const timer = setInterval(() => {
+      void loadOperational(token);
+    }, 15000);
+    return () => clearInterval(timer);
+  }, [token, loadOperational]);
 
   const login = async () => {
     setBusy(true);
@@ -292,7 +357,7 @@ export default function HomeScreen() {
 
     try {
       await load(token);
-      setMessage("Registry refreshed");
+      setMessage("Campus data refreshed");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Refresh failed");
     } finally {
@@ -311,6 +376,7 @@ export default function HomeScreen() {
     setToken("");
     setUser(null);
     setDevices([]);
+    devicesRef.current = [];
     setLocations([]);
   };
 
@@ -587,8 +653,9 @@ export default function HomeScreen() {
       }
       const connected = await bleDevice.isConnected() ? bleDevice : await bleDevice.connect({ timeout: 10000 });
       await connected.discoverAllServicesAndCharacteristics();
-      try { await connected.requestMTU(247); } catch (e) { throw new Error("BLE MTU negotiation failed; cannot safely transfer provisioning bundle"); }
-      await writeProvisioningBundleInChunks(connected, bundle);
+      await connected.writeCharacteristicWithResponseForService(
+        BLE_SERVICE, BLE_PROVISION, btoa(JSON.stringify(bundle))
+      );
       const stateChar = await connected.readCharacteristicForService(BLE_SERVICE, BLE_STATE);
       const stateText = stateChar.value ? atob(stateChar.value) : "";
       if (!stateText.startsWith("MASTER_KEY_INSTALLED;KEY_VERSION=1"))
@@ -646,112 +713,15 @@ export default function HomeScreen() {
 
     try {
       let oneTimeClaim = claimSecret.trim();
-      let provisioningBundle: any = null;
-      const pendingBundleStoreKey = `cg_pending_provision_${targetDeviceId}`;
-      const pendingClaimStoreKey = `cg_pending_claim_${targetDeviceId}`;
-      if (!oneTimeClaim && !originalDeviceKey.trim()) {
-        const savedClaim = await SecureStore.getItemAsync(pendingClaimStoreKey);
-        if (savedClaim) oneTimeClaim = savedClaim;
-        const savedBundle = await SecureStore.getItemAsync(pendingBundleStoreKey);
-        if (savedBundle) {
-          try {
-            const parsed = JSON.parse(savedBundle);
-            if (parsed?.deviceId === targetDeviceId && parsed?.deviceKey && parsed?.keyVersion)
-              provisioningBundle = parsed;
-          } catch {}
-        }
-      }
-      if (originalDeviceKey.trim()) {
-        const recovered = await request(
-          `/admin/devices/${targetDeviceId}/restore-original-key`,
-          token,
-          {
-            method: "POST",
-            body: JSON.stringify({
-              deviceKey: originalDeviceKey.trim(),
-              keyVersion: 1,
-              nodeType: nodeProfile
-            })
-          }
-        );
-        oneTimeClaim = recovered?.data?.claimSecret || "";
-        setOriginalDeviceKey("");
-        if (!oneTimeClaim) throw new Error("Backend did not return a one-time claim after restoring the original key.");
-        setMessage("Original device key verified and restored. Starting enrollment...");
-      } else if (!oneTimeClaim) {
-        if (!selected || selected.deviceId !== targetDeviceId)
-          throw new Error("Select the exact discovered node. Manual device IDs cannot be automatically adopted.");
-        if (selected.deviceRole !== "SENSING_NODE" || selected.commissioningState !== "UNCLAIMED")
-          throw new Error("Automatic enrollment requires an UNCLAIMED discovered sensing node.");
-        if (!selected.masterId || selected.masterId !== (masterId.trim() || "CG-MASTER-00001"))
-          throw new Error("The selected node is not associated with the selected Master. Refresh discovery and try again.");
-        const hardware = String(selected.hardwareFamily || "").toUpperCase();
-        if (!["ESP8266", "ESP32", "ESP32_C3"].includes(hardware))
-          throw new Error("Unknown or unsupported node hardware family. Refusing to guess the board type.");
-
-        // Reuse the exact existing PENDING credential if adoption already
-        // happened in an earlier attempt. The backend will refuse to issue a
-        // claim unless that same device ID has a matching pending credential.
-        let issued: any = null;
-        try {
-          issued = await request(`/admin/devices/${targetDeviceId}/reissue-claim`, token, {
-            method: "POST", body: JSON.stringify({})
-          });
-        } catch (claimError) {
-          const message = claimError instanceof Error ? claimError.message : String(claimError);
-          if (!message.toLowerCase().includes("no pending credential")) throw claimError;
-          issued = await request(`/admin/devices/${targetDeviceId}/adopt-discovered`, token, {
-            method: "POST",
-            body: JSON.stringify({ reason: `Admin-approved first credential adoption for ${hardware} sensing node` })
-          });
-        }
-        const issuedData = issued?.data || {};
-        provisioningBundle = issuedData.provisioningBundle || null;
-        oneTimeClaim = issuedData.claimSecret || issuedData.claimPayload?.claimSecret || "";
-        if (issuedData.deviceId !== targetDeviceId ||
-            provisioningBundle?.deviceId !== targetDeviceId ||
-            (issuedData.claimPayload && issuedData.claimPayload.deviceId !== targetDeviceId))
-          throw new Error("Backend credential/claim identity mismatch. Enrollment stopped.");
-        if (!provisioningBundle?.deviceKey || !provisioningBundle?.keyVersion || !oneTimeClaim)
-          throw new Error("Backend did not return the matching pending device key and claim. Enrollment stopped.");
-        await SecureStore.setItemAsync(pendingBundleStoreKey, JSON.stringify(provisioningBundle));
-        await SecureStore.setItemAsync(pendingClaimStoreKey, oneTimeClaim);
+      if (!oneTimeClaim) {
+        const claim = await request(`/admin/devices/${targetDeviceId}/reissue-claim`, token, {
+          method: "POST",
+          body: JSON.stringify({})
+        });
+        oneTimeClaim = claim?.data?.claimSecret || "";
       }
 
       if (!oneTimeClaim) throw new Error("No one-time claim is available for this node.");
-
-      // Transfer the newly-created credential to the exact discovered node
-      // through the verified nearby Master BLE connection. Wait for the
-      // Master to report the node's EEPROM acknowledgement before creating
-      // the HMAC challenge session.
-      if (provisioningBundle) {
-        if (!selected || selected.deviceId !== targetDeviceId ||
-            selected.deviceRole !== "SENSING_NODE" ||
-            selected.masterId !== (masterId.trim() || "CG-MASTER-00001"))
-          throw new Error("Provisioning is restricted to the exact selected sensing node and its recorded Master association.");
-        const connected = bleDevice && (await bleDevice.isConnected())
-          ? bleDevice
-          : await bleDevice!.connect({ timeout: 10000 });
-        await connected.discoverAllServicesAndCharacteristics();
-        try { await connected.requestMTU(247); } catch (e) { throw new Error("BLE MTU negotiation failed; cannot safely transfer provisioning bundle"); }
-        await writeProvisioningBundleInChunks(connected, provisioningBundle);
-        let installed = false;
-        let lastState = "";
-        for (let attempt = 0; attempt < 40; attempt++) {
-          const stateChar = await connected.readCharacteristicForService(BLE_SERVICE, BLE_STATE);
-          lastState = stateChar.value ? atob(stateChar.value) : "";
-          if (lastState.startsWith(`NODE_KEY_INSTALLED;${targetDeviceId};KEY_VERSION=${provisioningBundle.keyVersion}`)) {
-            installed = true;
-            break;
-          }
-          if (lastState.startsWith("ERROR;")) throw new Error(`Master rejected node provisioning: ${lastState}`);
-          await new Promise(resolve => setTimeout(resolve, 500));
-        }
-        if (!installed)
-          throw new Error(`Node has not acknowledged EEPROM credential storage. Last Master state: ${lastState || "no status"}. Enrollment session was not created.`);
-        await SecureStore.deleteItemAsync(pendingBundleStoreKey);
-        setMessage("Node credential stored and acknowledged. Starting HMAC challenge...");
-      }
       const r = await request("/enrollment/sessions", token, {
         method: "POST",
         body: JSON.stringify({
@@ -762,7 +732,6 @@ export default function HomeScreen() {
       });
 
       const data = r.data || {};
-      await SecureStore.deleteItemAsync(pendingClaimStoreKey);
       setSessionId(data.sessionId || "");
       setSessionStatus(data);
       setClaimSecret("");
@@ -783,6 +752,108 @@ export default function HomeScreen() {
       }
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not start enrollment");
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const recoverMissingKeyAndEnroll = async () => {
+    const targetDeviceId = selected?.deviceId || manualDeviceId.trim();
+    if (!targetDeviceId) {
+      setError("Enter the node device ID first.");
+      return;
+    }
+    if (!selectedLocationId) {
+      setError("Choose the installation location first.");
+      return;
+    }
+    if (!(await isMasterBleReady()) || !bleDevice) {
+      setError("Connect to CG-MASTER-00001 over BLE first.");
+      setTab("ble");
+      return;
+    }
+
+    setBusy(true);
+    setError("");
+    setMessage("Issuing a replacement device key...");
+    try {
+      const hardwareFamily = selected?.hardwareFamily || "ESP32";
+      const hardwareModel = hardwareFamily === "ESP32_C3"
+        ? "ESP32-C3 SuperMini"
+        : hardwareFamily === "ESP8266"
+          ? "NodeMCU-ESP8266"
+          : "ESP32-DevKit-V1";
+
+      const issued = await request(`/admin/devices/${targetDeviceId}/recover-missing-key`, token, {
+        method: "POST",
+        body: JSON.stringify({
+          hardwareFamily,
+          hardwareModel,
+          nodeType: nodeProfile,
+          locationId: selectedLocationId,
+          masterId: masterId.trim() || "CG-MASTER-00001"
+        })
+      });
+      const data = issued?.data;
+      if (!data?.provisioningBundle?.deviceKey || !data?.claimSecret || !data?.keyVersion) {
+        throw new Error("Backend did not return the one-time recovery bundle.");
+      }
+
+      const connected = await bleDevice.isConnected()
+        ? bleDevice
+        : await bleDevice.connect({ timeout: 10000 });
+      await connected.discoverAllServicesAndCharacteristics();
+      setMessage("Sending replacement key through the Master to the node...");
+      await connected.writeCharacteristicWithResponseForService(
+        BLE_SERVICE,
+        BLE_PROVISION,
+        btoa(JSON.stringify(data.provisioningBundle))
+      );
+
+      let acknowledged = false;
+      let lastState = "";
+      for (let attempt = 0; attempt < 25; attempt++) {
+        await new Promise(resolve => setTimeout(resolve, 1000));
+        const state = await connected.readCharacteristicForService(BLE_SERVICE, BLE_STATE);
+        lastState = state.value ? atob(state.value) : "";
+        setBleState(lastState || "Waiting for node EEPROM acknowledgement...");
+        if (lastState.startsWith(`NODE_KEY_INSTALLED;${targetDeviceId};KEY_VERSION=${data.keyVersion}`)) {
+          acknowledged = true;
+          break;
+        }
+        if (lastState.startsWith("ERROR;")) {
+          throw new Error(`Master provisioning failed: ${lastState}`);
+        }
+      }
+      if (!acknowledged) {
+        throw new Error(`Node did not confirm EEPROM storage. Last Master status: ${lastState || "no status"}. Backend credential remains PENDING.`);
+      }
+
+      await request(`/admin/devices/${targetDeviceId}/recover-missing-key/confirm`, token, {
+        method: "POST",
+        body: JSON.stringify({ keyVersion: data.keyVersion })
+      });
+
+      const enrolled = await request("/enrollment/sessions", token, {
+        method: "POST",
+        body: JSON.stringify({
+          deviceId: targetDeviceId,
+          claimSecret: data.claimSecret,
+          masterId: masterId.trim() || "CG-MASTER-00001"
+        })
+      });
+      setSessionId(enrolled?.data?.sessionId || "");
+      setSessionStatus(enrolled?.data || null);
+      setClaimSecret("");
+      setManualDeviceId(targetDeviceId);
+      await load(token);
+      const refreshed = await request("/registry/devices", token);
+      const restoredDevice = (Array.isArray(refreshed?.data) ? refreshed.data : [])
+        .find((item: Device) => item.deviceId === targetDeviceId);
+      if (restoredDevice) setSelected(restoredDevice);
+      setMessage(`New key stored and acknowledged (version ${data.keyVersion}). Credential activated; enrollment challenge ${enrolled?.data?.dispatchStatus || "created"}.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Device key recovery failed");
     } finally {
       setBusy(false);
     }
@@ -852,58 +923,6 @@ export default function HomeScreen() {
     }
   };
 
-  const loadDeviceTelemetry = async (deviceId: string) => {
-    try {
-      const [latest, history] = await Promise.all([
-        request(`/devices/${encodeURIComponent(deviceId)}/telemetry/latest`, token),
-        request(`/devices/${encodeURIComponent(deviceId)}/telemetry?limit=20`, token)
-      ]);
-      setLatestDeviceTelemetry(latest?.data?.latestTelemetry || null);
-      setDeviceTelemetryHistory(Array.isArray(history?.data) ? history.data : []);
-    } catch (e) {
-      setLatestDeviceTelemetry(null);
-      setDeviceTelemetryHistory([]);
-      setError(e instanceof Error ? e.message : "Could not load device telemetry");
-    }
-  };
-
-  const saveDeviceEdits = async () => {
-    if (!selected) return;
-    const chosenLocation = locations.find(x => x.locationId === selectedLocationId);
-    if (!chosenLocation) { setError("Choose a valid installation location."); return; }
-    if (nodeProfile === "ROOM" && chosenLocation.type !== "ROOM") { setError("ROOM nodes must be assigned to a ROOM location."); return; }
-    if (nodeProfile === "WATER" && chosenLocation.type !== "UTILITY_AREA") { setError("WATER nodes must be assigned to a UTILITY_AREA location."); return; }
-    setBusy(true); setError(""); setMessage("");
-    try {
-      const result = await request(`/registry/devices/${selected.deviceId}`, token, {
-        method: "PATCH",
-        body: JSON.stringify({ nodeType: nodeProfile, locationId: selectedLocationId })
-      });
-      setMessage(result?.requiresReconfiguration
-        ? "Device details saved. Profile changed; device is CONFIGURING and must receive the matching hardware configuration before telemetry is accepted."
-        : "Device assignment saved.");
-      await load(token);
-      const fresh = await request(`/registry/devices`, token);
-      const updated = (fresh?.data || []).find((d: Device) => d.deviceId === selected.deviceId);
-      if (updated) setSelected(updated);
-    } catch (e) { setError(e instanceof Error ? e.message : "Could not update device"); }
-    finally { setBusy(false); }
-  };
-
-  const renameLocation = async (location: Location) => {
-    const name = (locationNameDrafts[location.locationId] ?? location.name).trim();
-    if (name.length < 2) { setError("Location name must contain at least 2 characters."); return; }
-    setBusy(true); setError(""); setMessage("");
-    try {
-      await request(`/registry/locations/${location.locationId}`, token, {
-        method: "PATCH", body: JSON.stringify({ name })
-      });
-      setMessage(`Renamed ${location.locationId}. Device assignments were preserved.`);
-      await load(token);
-    } catch (e) { setError(e instanceof Error ? e.message : "Could not rename location"); }
-    finally { setBusy(false); }
-  };
-
   const approveAndActivateNode = async () => {
     if (!selected) return;
     if (!(await isMasterBleReady())) {
@@ -961,6 +980,43 @@ export default function HomeScreen() {
     }
   };
 
+  const acknowledgeIncident = async (incidentId: string) => {
+    setBusy(true); setError(""); setMessage("");
+    try {
+      await request(`/incidents/${encodeURIComponent(incidentId)}/acknowledge`, token, {
+        method: "POST", body: JSON.stringify({})
+      });
+      await loadOperational(token);
+      setMessage(`Incident ${incidentId} acknowledged.`);
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not acknowledge incident");
+    } finally { setBusy(false); }
+  };
+
+  const submitReport = async () => {
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const location = locations.find(x => x.locationId === reportLocationId);
+      if (!location) throw new Error("Select a valid location before submitting the report.");
+      const resolvedSiteId = location.siteId || siteId;
+      await request("/reports", token, {
+        method: "POST",
+        body: JSON.stringify({
+          title: reportTitle.trim(), description: reportDescription.trim(),
+          category: reportCategory, severity: reportSeverity,
+          locationId: location.locationId, siteId: resolvedSiteId,
+          isSimulated: false
+        })
+      });
+      setReportTitle(""); setReportDescription("");
+      await loadOperational(token);
+      setMessage("Report submitted. It is recorded as a user report; sensor verification is not implied.");
+      setTab("alerts");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not submit report");
+    } finally { setBusy(false); }
+  };
+
   const counts = useMemo(
     () => ({
       total: devices.length,
@@ -977,6 +1033,42 @@ export default function HomeScreen() {
     }),
     [devices]
   );
+
+  const operationalCounts = useMemo(() => ({
+    online: devices.filter(d => d.status === "ONLINE").length,
+    stale: devices.filter(d => d.status === "STALE").length,
+    offline: devices.filter(d => d.status === "OFFLINE").length,
+    unknown: devices.filter(d => !["ONLINE", "STALE", "OFFLINE"].includes(d.status || "")).length,
+    critical: incidents.filter(i => i.severity === "CRITICAL" && !["RESOLVED", "CLOSED"].includes(i.status || "")).length,
+    openIncidents: incidents.filter(i => !["RESOLVED", "CLOSED"].includes(i.status || "")).length,
+    openTickets: tickets.filter(t => !["RESOLVED", "CLOSED"].includes(t.status || "")).length
+  }), [devices, incidents, tickets]);
+
+  const selectedMonitorDevice = devices.find(d => d.deviceId === monitorDeviceId) || null;
+  const selectedMonitor = monitorDeviceId ? telemetryByDevice[monitorDeviceId] : null;
+  const selectedHistory = monitorDeviceId ? historyByDevice[monitorDeviceId] || [] : [];
+
+  const locationName = (id?: string | null) => {
+    if (!id) return "Unassigned";
+    return locations.find(l => l.locationId === id)?.name || id;
+  };
+
+  const displayValue = (value: unknown) => {
+    if (typeof value !== "number" || !Number.isFinite(value)) return "No valid reading";
+    return value.toFixed(2);
+  };
+
+  const displayTime = (value?: string) => {
+    if (!value) return "No timestamp available";
+    const date = new Date(value);
+    return Number.isNaN(date.getTime()) ? "Invalid timestamp" : date.toLocaleString();
+  };
+
+  const openMonitor = (device: Device) => {
+    setMonitorDeviceId(device.deviceId);
+    setSelected(device);
+    setTab("monitor");
+  };
 
   if (!user) {
     return (
@@ -1023,7 +1115,7 @@ export default function HomeScreen() {
     <SafeAreaView style={s.safe}>
       <View style={s.header}>
         <View>
-          <Text style={s.title}>Device Manager</Text>
+          <Text style={s.title}>Campus Guardian</Text>
           <Text style={s.muted}>
             Welcome, {user.displayName || user.email}
           </Text>
@@ -1034,34 +1126,17 @@ export default function HomeScreen() {
         </Pressable>
       </View>
 
-      <View style={s.tabs}>
-        {(
-          ["devices", "locations", "enroll", "edit", "ble"] as const
-        ).map(x => (
-          <Pressable
-            key={x}
-            onPress={() => setTab(x)}
-            style={[s.tab, tab === x && s.tabOn]}
-          >
-            <Text
-              style={[
-                s.tabText,
-                tab === x && s.tabTextOn
-              ]}
-            >
-              {x === "devices"
-                ? "Devices"
-                : x === "locations"
-                  ? "Locations"
-                  : x === "enroll"
-                    ? "Enroll node"
-                    : x === "edit"
-                      ? "Edit device"
-                      : "Master BLE"}
-            </Text>
+      <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.tabs}>
+        {([
+          ["overview", "Overview"], ["monitor", "Monitor"], ["alerts", "Alerts"],
+          ["report", "Report issue"], ["maintenance", "Maintenance"], ["devices", "Devices"],
+          ["locations", "Locations"], ["enroll", "Enroll"], ["ble", "Master BLE"]
+        ] as const).map(([x, label]) => (
+          <Pressable key={x} onPress={() => setTab(x)} style={[s.tab, tab === x && s.tabOn]}>
+            <Text style={[s.tabText, tab === x && s.tabTextOn]}>{label}</Text>
           </Pressable>
         ))}
-      </View>
+      </ScrollView>
 
       <ScrollView
         contentContainerStyle={s.content}
@@ -1075,6 +1150,143 @@ export default function HomeScreen() {
       >
         {error ? <Text style={s.error}>{error}</Text> : null}
         {message ? <Text style={s.success}>{message}</Text> : null}
+
+        {tab === "overview" ? (
+          <>
+            <View style={s.heroCard}>
+              <Text style={s.eyebrow}>CAMPUS OPERATIONS</Text>
+              <Text style={s.heroTitle}>What needs attention?</Text>
+              <Text style={s.muted}>A live operational summary based on backend device state, incidents and work orders.</Text>
+              <Text style={s.small}>Last refreshed: {displayTime(opsUpdatedAt)}</Text>
+            </View>
+            <View style={s.stats}>
+              <View style={s.stat}><Text style={s.statNum}>{counts.total}</Text><Text style={s.muted}>DEVICES</Text></View>
+              <View style={s.stat}><Text style={s.statNum}>{operationalCounts.online}</Text><Text style={s.muted}>ONLINE</Text></View>
+              <View style={s.stat}><Text style={s.statNum}>{counts.pending}</Text><Text style={s.muted}>PENDING</Text></View>
+            </View>
+            <View style={s.stats}>
+              <View style={s.stat}><Text style={s.statNum}>{operationalCounts.critical}</Text><Text style={s.muted}>CRITICAL</Text></View>
+              <View style={s.stat}><Text style={s.statNum}>{operationalCounts.openIncidents}</Text><Text style={s.muted}>OPEN ISSUES</Text></View>
+              <View style={s.stat}><Text style={s.statNum}>{operationalCounts.openTickets}</Text><Text style={s.muted}>WORK ORDERS</Text></View>
+            </View>
+            <Text style={s.heading}>Connectivity health</Text>
+            <View style={s.card}>
+              <View style={s.row}><Text style={s.cardTitle}>Online</Text><Text style={s.goodText}>{operationalCounts.online}</Text></View>
+              <View style={s.row}><Text style={s.cardTitle}>Stale</Text><Text style={s.warningText}>{operationalCounts.stale}</Text></View>
+              <View style={s.row}><Text style={s.cardTitle}>Offline</Text><Text style={s.dangerText}>{operationalCounts.offline}</Text></View>
+              <View style={s.row}><Text style={s.cardTitle}>Unknown / other</Text><Text style={s.pill}>{operationalCounts.unknown}</Text></View>
+              <Text style={s.small}>Connectivity labels come from backend device status. Unknown is not treated as healthy.</Text>
+            </View>
+            <View style={s.row}><Text style={s.heading}>Recent incidents</Text><Pressable onPress={() => setTab("alerts")}><Text style={s.link}>View all</Text></Pressable></View>
+            {incidents.filter(i => !["RESOLVED", "CLOSED"].includes(i.status || "")).slice(0, 4).map(i => (
+              <View key={i.incidentId} style={s.card}>
+                <View style={s.row}><Text style={s.cardTitle}>{i.title}</Text><Text style={i.severity === "CRITICAL" ? s.dangerText : s.warningText}>{i.severity || "UNSPECIFIED"}</Text></View>
+                <Text style={s.small}>{i.locationId || "Location unknown"} · {i.status || "Status unknown"}</Text>
+                <Text style={s.small}>{displayTime(i.createdAt)}{i.isSimulated ? " · SIMULATED" : ""}</Text>
+              </View>
+            ))}
+            {incidents.length === 0 ? <Text style={s.empty}>No incident records returned. This does not prove all sensors are normal.</Text> : null}
+            <Text style={s.heading}>Latest device activity</Text>
+            {devices.filter(d => d.commissioningState === "ACTIVE").slice(0, 5).map(d => {
+              const snap = telemetryByDevice[d.deviceId]?.latestTelemetry;
+              return <Pressable key={d.deviceId} style={s.card} onPress={() => openMonitor(d)}>
+                <View style={s.row}><Text style={s.cardTitle}>{d.deviceId}</Text><Text style={s.pill}>{d.status || "UNKNOWN"}</Text></View>
+                <Text style={s.small}>{locationName(d.locationId)} · {d.nodeType || "Profile unknown"}</Text>
+                <Text style={s.small}>{snap ? `Latest frame #${snap.sequence ?? "?"} · ${displayTime(snap.receivedAt || snap.serverReceivedAt)}` : "No latest telemetry available"}</Text>
+                <Text style={s.link}>Open monitoring →</Text>
+              </Pressable>;
+            })}
+          </>
+        ) : null}
+
+        {tab === "monitor" ? (
+          <>
+            <Text style={s.heading}>Live monitoring</Text>
+            <Text style={s.muted}>Select an active device. Readings refresh automatically every 15 seconds while this session is open.</Text>
+            <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.deviceChips}>
+              {devices.filter(d => d.commissioningState === "ACTIVE").map(d => (
+                <Pressable key={d.deviceId} onPress={() => setMonitorDeviceId(d.deviceId)} style={[s.chip, monitorDeviceId === d.deviceId && s.chipOn]}>
+                  <Text style={s.chipText}>{d.deviceId}</Text>
+                </Pressable>
+              ))}
+            </ScrollView>
+            {!devices.some(d => d.commissioningState === "ACTIVE") ? <Text style={s.empty}>No active devices are registered.</Text> : null}
+            {selectedMonitorDevice ? <>
+              <View style={s.card}>
+                <View style={s.row}><Text style={s.cardTitle}>{selectedMonitorDevice.deviceId}</Text><Text style={s.pill}>{selectedMonitor?.status || selectedMonitorDevice.status || "UNKNOWN"}</Text></View>
+                <Text style={s.small}>{selectedMonitorDevice.hardwareFamily || "Hardware unknown"} · {selectedMonitorDevice.nodeType || "Profile unknown"}</Text>
+                <Text style={s.small}>Location: {locationName(selectedMonitorDevice.locationId)}</Text>
+                <Text style={s.small}>Last device seen: {displayTime(selectedMonitor?.lastSeen || selectedMonitorDevice.lastSeen)}</Text>
+                <Text style={s.small}>Packet: {selectedMonitor?.latestTelemetry?.packetType || "No telemetry"} · Sequence: {selectedMonitor?.latestTelemetry?.sequence ?? "—"}</Text>
+              </View>
+              <View style={s.stats}>
+                {[0,1,2].map(index => {
+                  const latest = selectedMonitor?.latestTelemetry;
+                  const value = latest?.values?.[index] ?? (index === 0 ? latest?.channel1 : index === 1 ? latest?.channel2 : latest?.channel3);
+                  return <View key={index} style={s.channelCard}><Text style={s.channelLabel}>CHANNEL {index + 1}</Text><Text style={s.channelValue}>{displayValue(value)}</Text><Text style={s.small}>Raw value · unit not mapped</Text></View>;
+                })}
+              </View>
+              <Text style={s.heading}>Recent telemetry</Text>
+              {selectedHistory.slice(0, 20).map((frame, index) => <View key={String(frame._id || `${frame.sequence}-${index}`)} style={s.historyRow}>
+                <View style={{ flex: 1 }}><Text style={s.cardTitle}>Sequence {frame.sequence ?? "—"}</Text><Text style={s.small}>{displayTime(frame.serverReceivedAt)}</Text></View>
+                <Text style={s.small}>{[0,1,2].map(i => displayValue(frame.values?.[i] ?? frame.readings?.[`channel${i+1}`])).join("  /  ")}</Text>
+              </View>)}
+              {selectedHistory.length === 0 ? <Text style={s.empty}>No telemetry history returned for this device.</Text> : null}
+            </> : <Text style={s.empty}>Choose an active device above to inspect its readings.</Text>}
+          </>
+        ) : null}
+
+        {tab === "alerts" ? (
+          <>
+            <Text style={s.heading}>Alerts and incidents</Text>
+            <Text style={s.muted}>Actionable incidents from the backend. Raw sensor changes are not automatically presented as alerts.</Text>
+            {incidents.map(i => <View key={i.incidentId} style={s.card}>
+              <View style={s.row}><Text style={s.cardTitle}>{i.title}</Text><Text style={i.severity === "CRITICAL" ? s.dangerText : i.severity === "HIGH" || i.severity === "WARNING" ? s.warningText : s.pill}>{i.severity || "UNSPECIFIED"}</Text></View>
+              <Text style={s.small}>{i.incidentId} · {i.category || "GENERAL"}</Text>
+              <Text style={s.muted}>{i.description || "No description supplied."}</Text>
+              <Text style={s.small}>Location: {locationName(i.locationId)} · Device: {i.deviceId || "Not linked"}</Text>
+              <Text style={s.small}>State: {i.status || "UNKNOWN"} · {displayTime(i.createdAt)}</Text>
+              {i.isSimulated ? <Text style={s.warningText}>SIMULATED / DEMO INCIDENT</Text> : null}
+              {i.status === "OPEN" && ["MAINTENANCE_WORKER", "MANAGER", "ADMIN"].includes(user.role) ? <Btn label={busy ? "Working..." : "Acknowledge incident"} onPress={() => acknowledgeIncident(i.incidentId)} disabled={busy} secondary /> : null}
+            </View>)}
+            {incidents.length === 0 ? <Text style={s.empty}>No incident records are currently available.</Text> : null}
+          </>
+        ) : null}
+
+        {tab === "report" ? (
+          <>
+            <Text style={s.heading}>Report a problem</Text>
+            <Text style={s.muted}>Submit a staff/resident observation. This creates a user-reported incident; it does not claim that a sensor confirmed the issue.</Text>
+            <View style={s.card}>
+              <Text style={s.cardTitle}>Problem title</Text>
+              <TextInput style={s.input} value={reportTitle} onChangeText={setReportTitle} placeholder="e.g. Water leaking near tank" placeholderTextColor="#718096" />
+              <Text style={s.cardTitle}>Description</Text>
+              <TextInput style={[s.input, { minHeight: 100, textAlignVertical: "top" }]} multiline value={reportDescription} onChangeText={setReportDescription} placeholder="Describe what you observed..." placeholderTextColor="#718096" />
+              <Text style={s.cardTitle}>Category</Text>
+              <View style={s.row}>{(["WATER", "ENVIRONMENT", "DEVICE", "ELECTRICAL", "GENERAL"] as const).map(x => <Btn key={x} label={x} onPress={() => setReportCategory(x)} secondary={reportCategory !== x} />)}</View>
+              <Text style={s.cardTitle}>Severity</Text>
+              <View style={s.row}>{(["CRITICAL", "HIGH", "WARNING", "INFO"] as const).map(x => <Btn key={x} label={x} onPress={() => setReportSeverity(x)} secondary={reportSeverity !== x} />)}</View>
+              <Text style={s.cardTitle}>Location</Text>
+              {locations.map(location => <Pressable key={location.locationId} onPress={() => setReportLocationId(location.locationId)} style={[s.locationOption, reportLocationId === location.locationId && s.selected]}><Text style={s.cardTitle}>{location.name}</Text><Text style={s.small}>{location.locationId} · {location.type}</Text></Pressable>)}
+              <Btn label={busy ? "Submitting..." : "Submit report"} onPress={submitReport} disabled={busy || reportTitle.trim().length < 4 || reportDescription.trim().length < 8 || !reportLocationId} />
+            </View>
+          </>
+        ) : null}
+
+        {tab === "maintenance" ? (
+          <>
+            <Text style={s.heading}>Maintenance work orders</Text>
+            <Text style={s.muted}>Track work order state and due dates. Actions are only shown when supported by the backend and the signed-in role.</Text>
+            {tickets.map(t => <View key={t.ticketId} style={s.card}>
+              <View style={s.row}><Text style={s.cardTitle}>{t.title}</Text><Text style={t.priority === "CRITICAL" || t.priority === "HIGH" ? s.warningText : s.pill}>{t.priority || "NORMAL"}</Text></View>
+              <Text style={s.small}>{t.ticketId} · {t.status || "UNKNOWN"}</Text>
+              <Text style={s.muted}>{t.description || "No description supplied."}</Text>
+              <Text style={s.small}>Location: {locationName(t.locationId)}</Text>
+              <Text style={s.small}>Due: {displayTime(t.dueAt)} · Created: {displayTime(t.createdAt)}</Text>
+            </View>)}
+            {tickets.length === 0 ? <Text style={s.empty}>No maintenance work orders returned for your account.</Text> : null}
+          </>
+        ) : null}
 
         {tab === "devices" ? (
           <>
@@ -1108,8 +1320,19 @@ export default function HomeScreen() {
               </Text>
             ) : (
               devices.map(d => (
-                <View
+                <Pressable
                   key={d.deviceId}
+                  onPress={() => {
+                    if (d.commissioningState === "ACTIVE") openMonitor(d);
+                    else {
+                      setSelected(d);
+                      setNodeProfile(d.nodeType === "WATER" ? "WATER" : "ROOM");
+                      setSelectedLocationId(d.locationId || "");
+                      setTab("enroll");
+                      setError("");
+                      setMessage("");
+                    }
+                  }}
                   style={[
                     s.card,
                     selected?.deviceId === d.deviceId && s.selected
@@ -1123,7 +1346,7 @@ export default function HomeScreen() {
                   </View>
 
                   <Text style={s.muted}>
-                    {hardwareLabel(d.hardwareFamily)} -{" "}
+                    {d.hardwareFamily || "Hardware unknown"} -{" "}
                     {d.deviceRole || "Role unknown"} -{" "}
                     {d.nodeType || "Type unknown"}
                   </Text>
@@ -1133,25 +1356,10 @@ export default function HomeScreen() {
                     {d.locationId || "Unassigned"}
                   </Text>
 
-                  <View style={s.row}>
-                    <Pressable onPress={() => {
-                      setSelected(d);
-                      setNodeProfile(d.nodeType === "WATER" ? "WATER" : "ROOM");
-                      setSelectedLocationId(d.locationId || "");
-                      setLatestDeviceTelemetry(null);
-                      setDeviceTelemetryHistory([]);
-                      loadDeviceTelemetry(d.deviceId);
-                      setTab("edit");
-                      setError("");
-                      setMessage("");
-                    }}>
-                      <Text style={s.link}>Edit device</Text>
-                    </Pressable>
-                    <Pressable onPress={() => { setSelected(d); setNodeProfile(d.nodeType === "WATER" ? "WATER" : "ROOM"); setSelectedLocationId(d.locationId || ""); setTab("enroll"); setError(""); setMessage(""); }}>
-                      <Text style={s.link}>Open commissioning -&gt;</Text>
-                    </Pressable>
-                  </View>
-                </View>
+                  <Text style={s.link}>
+                    {d.commissioningState === "ACTIVE" ? "Open live monitoring →" : "Select for commissioning →"}
+                  </Text>
+                </Pressable>
               ))
             )}
           </>
@@ -1328,63 +1536,15 @@ export default function HomeScreen() {
 
             {locations.map(location => (
               <View key={location.locationId} style={s.card}>
-                <Text style={s.small}>{location.locationId} - {location.type}</Text>
-                <TextInput
-                  style={s.input}
-                  value={locationNameDrafts[location.locationId] ?? location.name}
-                  onChangeText={value => setLocationNameDrafts(prev => ({ ...prev, [location.locationId]: value }))}
-                  placeholder="Location display name"
-                />
-                <Text style={s.small}>Parent: {location.parentLocationId || "None"}</Text>
-                <Btn label="Save location name" onPress={() => renameLocation(location)} disabled={busy} secondary />
+                <Text style={s.cardTitle}>{location.name}</Text>
+                <Text style={s.small}>
+                  {location.locationId} - {location.type}
+                </Text>
+                <Text style={s.small}>
+                  Parent: {location.parentLocationId || "None"}
+                </Text>
               </View>
             ))}
-          </>
-        ) : null}
-
-        {tab === "edit" ? (
-          <>
-            <Text style={s.heading}>Edit registered node</Text>
-            {selected ? (
-              <View style={s.card}>
-                <Text style={s.cardTitle}>{selected.deviceId}</Text>
-                <Text style={s.small}>Hardware: {hardwareLabel(selected.hardwareFamily)} · State: {selected.commissioningState || "Unknown"}</Text>
-                <Text style={s.heading}>Latest authenticated readings</Text>
-                <Btn label="Refresh readings" onPress={() => loadDeviceTelemetry(selected.deviceId)} disabled={busy} secondary />
-                {latestDeviceTelemetry ? (
-                  <View style={s.card}>
-                    {Object.entries(latestDeviceTelemetry).filter(([key]) => !["sequence", "bootId", "bootCounter", "serverReceivedAt", "receivedAt"].includes(key)).map(([key, value]) => (
-                      <Text key={key} style={s.small}>{key}: {String(value ?? "N/A")}</Text>
-                    ))}
-                    <Text style={s.small}>Sequence: {latestDeviceTelemetry.sequence ?? "-"}</Text>
-                    <Text style={s.small}>Received: {latestDeviceTelemetry.serverReceivedAt || "-"}</Text>
-                  </View>
-                ) : <Text style={s.empty}>No authenticated telemetry stored yet. Heartbeats update online status but do not create sensor readings.</Text>}
-                <Text style={s.heading}>Recent telemetry history</Text>
-                {deviceTelemetryHistory.slice(0, 5).map((record: any) => (
-                  <View key={record._id || `${record.bootId}-${record.sequence}`} style={s.card}>
-                    <Text style={s.small}>Sequence {record.sequence} · {record.serverReceivedAt ? new Date(record.serverReceivedAt).toLocaleString() : "time unavailable"}</Text>
-                    <Text style={s.small}>{JSON.stringify(record.readings || {})}</Text>
-                  </View>
-                ))}
-                {deviceTelemetryHistory.length === 0 ? <Text style={s.empty}>No telemetry history has been stored.</Text> : null}
-                <Text style={s.heading}>Node profile</Text>
-                <View style={s.row}>
-                  <Btn label="ROOM" onPress={() => setNodeProfile("ROOM")} secondary={nodeProfile !== "ROOM"} />
-                  <Btn label="WATER" onPress={() => setNodeProfile("WATER")} secondary={nodeProfile !== "WATER"} />
-                </View>
-                <Text style={s.heading}>Assigned location</Text>
-                {locations.filter(x => nodeProfile === "ROOM" ? x.type === "ROOM" : x.type === "UTILITY_AREA").map(location => (
-                  <Pressable key={location.locationId} onPress={() => setSelectedLocationId(location.locationId)} style={[s.card, selectedLocationId === location.locationId && s.selected]}>
-                    <Text style={s.cardTitle}>{location.name}</Text>
-                    <Text style={s.small}>{location.locationId}</Text>
-                  </Pressable>
-                ))}
-                <Text style={s.muted}>Changing ROOM/WATER profile puts the device into CONFIGURING. The physical firmware must be configured and verified before it can become ACTIVE again.</Text>
-                <Btn label={busy ? "Saving..." : "Save device changes"} onPress={saveDeviceEdits} disabled={busy || !selectedLocationId} />
-                <Btn label="Open commissioning workflow" onPress={() => setTab("enroll")} secondary />
-              </View>
-            ) : <Text style={s.empty}>Select a device from the Devices tab first.</Text>}
           </>
         ) : null}
 
@@ -1399,24 +1559,13 @@ export default function HomeScreen() {
               placeholder="Node device ID (e.g. CG-PEND-...)"
               autoCapitalize="characters"
             />
-            <TextInput
-              style={s.input}
-              value={originalDeviceKey}
-              onChangeText={setOriginalDeviceKey}
-              placeholder="Original device key (only for deleted-record recovery)"
-              secureTextEntry
-              autoCapitalize="none"
-              autoCorrect={false}
-            />
-            <Text style={s.muted}>Enter the original 32-byte device key only if this node's backend credential was deleted. It is sent to the backend for encrypted storage and is never displayed back.</Text>
-
             {selected ? (
               <View style={s.card}>
                 <Text style={s.cardTitle}>
                   {selected.deviceId}
                 </Text>
                 <Text style={s.small}>
-                  {hardwareLabel(selected.hardwareFamily)}
+                  {selected.hardwareFamily || "Hardware unknown"}
                 </Text>
               </View>
             ) : (
@@ -1467,6 +1616,13 @@ export default function HomeScreen() {
               label="Start enrollment"
               onPress={startEnrollment}
               disabled={busy || (!selected && !manualDeviceId.trim()) || (selected?.commissioningState === "ACTIVE") || !masterId.trim() || !bleIdentity || !bleDevice || !selectedLocationId}
+            />
+
+            <Btn
+              label="Recover missing device key"
+              onPress={recoverMissingKeyAndEnroll}
+              disabled={busy || !manualDeviceId.trim() && !selected || !masterId.trim() || !bleIdentity || !bleDevice || !selectedLocationId}
+              secondary
             />
 
             {sessionId ? (
@@ -1533,10 +1689,28 @@ const s = StyleSheet.create({
   tabs: {
     flexDirection: "row",
     paddingHorizontal: 10,
-    gap: 5
+    gap: 6,
+    paddingBottom: 8
   },
+  heroCard: { backgroundColor: "#173B36", borderRadius: 16, padding: 18, gap: 8 },
+  eyebrow: { color: "#65D6AD", fontSize: 10, fontWeight: "800", letterSpacing: 1.4 },
+  heroTitle: { color: "#FFFFFF", fontSize: 24, fontWeight: "800" },
+  goodText: { color: "#65D6AD", fontWeight: "800" },
+  warningText: { color: "#F6C76B", fontWeight: "800" },
+  dangerText: { color: "#FF8585", fontWeight: "800" },
+  channelCard: { flex: 1, minWidth: 100, backgroundColor: "#172338", padding: 12, borderRadius: 12, gap: 6 },
+  channelLabel: { color: "#9BAABD", fontSize: 10, fontWeight: "800" },
+  channelValue: { color: "#FFFFFF", fontSize: 19, fontWeight: "800" },
+  deviceChips: { gap: 8, paddingVertical: 6 },
+  chip: { backgroundColor: "#172338", paddingHorizontal: 12, paddingVertical: 10, borderRadius: 20 },
+  chipOn: { backgroundColor: "#1E493F", borderWidth: 1, borderColor: "#65D6AD" },
+  chipText: { color: "#D2DCE8", fontSize: 11, fontWeight: "700" },
+  historyRow: { backgroundColor: "#172338", padding: 12, borderRadius: 10, flexDirection: "row", alignItems: "center", gap: 10 },
+  locationOption: { backgroundColor: "#101B2B", padding: 12, borderRadius: 9, gap: 4 },
   tab: {
-    flex: 1,
+    flex: 0,
+    minWidth: 82,
+    paddingHorizontal: 12,
     paddingVertical: 12,
     borderRadius: 9,
     alignItems: "center",
