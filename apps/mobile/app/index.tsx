@@ -133,8 +133,12 @@ export default function HomeScreen() {
 
   const [selected, setSelected] = useState<Device | null>(null);
   const [claimSecret, setClaimSecret] = useState("");
+  const [manualDeviceId, setManualDeviceId] = useState("");
+  const [originalDeviceKey, setOriginalDeviceKey] = useState("");
   const [masterId, setMasterId] = useState("CG-MASTER-00001");
   const [masterCommissioning, setMasterCommissioning] = useState(false);
+  const [nodeProfile, setNodeProfile] = useState<"ROOM" | "WATER">("ROOM");
+  const [selectedLocationId, setSelectedLocationId] = useState("");
 
   const [siteId, setSiteId] = useState("EXPO_SITE");
   const [siteName, setSiteName] = useState("Expo Site");
@@ -501,6 +505,11 @@ export default function HomeScreen() {
               }
 
               setBleIdentity(id);
+              connected.onDisconnected(() => {
+                setBleDevice(null);
+                setBleIdentity("");
+                setBleState("Master BLE disconnected. Reconnect before enrollment or approval.");
+              });
               setBleState(`Connected - ${st}`);
 
               setMessage("BLE identity verified. The Master is ready for app-led commissioning.");
@@ -583,8 +592,26 @@ export default function HomeScreen() {
     setBleState("Disconnected");
   };
 
+  const isMasterBleReady = async () => {
+    if (!bleDevice || bleIdentity !== "CG-MASTER-00001") return false;
+    try { return await bleDevice.isConnected(); } catch { return false; }
+  };
+
   const startEnrollment = async () => {
-    if (!selected) return;
+    const targetDeviceId = selected?.deviceId || manualDeviceId.trim();
+    if (!targetDeviceId) {
+      setError("Select a registered node or enter its firmware device ID.");
+      return;
+    }
+    if (!(await isMasterBleReady())) {
+      setError("Connect to and verify CG-MASTER-00001 over BLE before starting enrollment.");
+      setTab("ble");
+      return;
+    }
+    if (!selectedLocationId) {
+      setError("Choose an installation location before starting enrollment.");
+      return;
+    }
 
     setBusy(true);
     setError("");
@@ -593,33 +620,62 @@ export default function HomeScreen() {
 
     try {
       let oneTimeClaim = claimSecret.trim();
-      if (!oneTimeClaim) {
-        const claim = await request(`/admin/devices/${selected.deviceId}/reissue-claim`, token, {
-          method: "POST", body: JSON.stringify({})
+      if (originalDeviceKey.trim()) {
+        const recovered = await request(
+          `/admin/devices/${targetDeviceId}/restore-original-key`,
+          token,
+          {
+            method: "POST",
+            body: JSON.stringify({
+              deviceKey: originalDeviceKey.trim(),
+              keyVersion: 1,
+              nodeType: nodeProfile
+            })
+          }
+        );
+        oneTimeClaim = recovered?.data?.claimSecret || "";
+        setOriginalDeviceKey("");
+        if (!oneTimeClaim) throw new Error("Backend did not return a one-time claim after restoring the original key.");
+        setMessage("Original device key verified and restored. Starting enrollment...");
+      } else if (!oneTimeClaim) {
+        const claim = await request(`/admin/devices/${targetDeviceId}/reissue-claim`, token, {
+          method: "POST",
+          body: JSON.stringify({})
         });
         oneTimeClaim = claim?.data?.claimSecret || "";
       }
-      if (!oneTimeClaim) throw new Error("Backend did not issue a one-time node claim");
+
+      if (!oneTimeClaim) throw new Error("No one-time claim is available for this node.");
       const r = await request("/enrollment/sessions", token, {
-        method: "POST", body: JSON.stringify({
-          deviceId: selected.deviceId, claimSecret: oneTimeClaim, masterId: masterId.trim() || "CG-MASTER-00001"
+        method: "POST",
+        body: JSON.stringify({
+          deviceId: targetDeviceId,
+          claimSecret: oneTimeClaim,
+          masterId: masterId.trim() || "CG-MASTER-00001"
         })
       });
 
       const data = r.data || {};
-
       setSessionId(data.sessionId || "");
       setSessionStatus(data);
+      setClaimSecret("");
+      setManualDeviceId(targetDeviceId);
 
       setMessage(
         data.dispatchStatus === "PUBLISHED"
-          ? "Enrollment challenge published to the Master. Approval is not yet complete."
+          ? "Enrollment challenge published to the Master. Wait for proof verification, then approve the selected profile and location."
           : "Enrollment session created, but challenge was not published. Retry dispatch when the Master is available."
       );
+      await load(token);
+      const refreshedRegistry = await request("/registry/devices", token);
+      const restoredDevice = (Array.isArray(refreshedRegistry?.data) ? refreshedRegistry.data : [])
+        .find((item: Device) => item.deviceId === targetDeviceId);
+      if (restoredDevice) {
+        setSelected(restoredDevice);
+        setNodeProfile(restoredDevice.nodeType === "WATER" ? "WATER" : "ROOM");
+      }
     } catch (e) {
-      setError(
-        e instanceof Error ? e.message : "Could not start enrollment"
-      );
+      setError(e instanceof Error ? e.message : "Could not start enrollment");
     } finally {
       setBusy(false);
     }
@@ -647,18 +703,25 @@ export default function HomeScreen() {
 
   const approveAndActivateNode = async () => {
     if (!selected) return;
+    if (!(await isMasterBleReady())) {
+      setError("Master BLE connection was lost. Reconnect before approving this node.");
+      setTab("ble");
+      return;
+    }
+    if (!selectedLocationId) { setError("Choose a location before approving the node."); return; }
+    const chosenLocation = locations.find(x => x.locationId === selectedLocationId);
+    if (!chosenLocation) { setError("Selected location is no longer available. Refresh the registry."); return; }
+    if (nodeProfile === "ROOM" && chosenLocation.type !== "ROOM") { setError("ROOM profile requires a ROOM location."); return; }
+    if (nodeProfile === "WATER" && chosenLocation.type !== "UTILITY_AREA") { setError("WATER profile requires a UTILITY_AREA location."); return; }
     setBusy(true); setError(""); setMessage("");
     try {
       const current = sessionStatus?.status;
       if (current !== "PENDING_APPROVAL")
         throw new Error("Node must first complete HMAC enrollment and reach PENDING_APPROVAL");
       await request(`/registry/devices/${selected.deviceId}/approve`, token, {
-        method: "POST", body: JSON.stringify({ locationId: "ROOM_101", masterId: "CG-MASTER-00001" })
+        method: "POST", body: JSON.stringify({ locationId: selectedLocationId, masterId: "CG-MASTER-00001", nodeType: nodeProfile })
       });
-      await request(`/registry/devices/${selected.deviceId}/activate`, token, {
-        method: "POST", body: JSON.stringify({})
-      });
-      setMessage("Node approved, assigned to Room 101, and activated.");
+      setMessage(`Node approved and assigned as ${nodeProfile} at ${chosenLocation.name}. Firmware configuration and acknowledgement are still required before activation.`);
       await load(token);
       const latest = await request(`/enrollment/sessions/${sessionId}`, token);
       setSessionStatus(latest.data);
@@ -844,6 +907,8 @@ export default function HomeScreen() {
                   key={d.deviceId}
                   onPress={() => {
                     setSelected(d);
+                    setNodeProfile(d.nodeType === "WATER" ? "WATER" : "ROOM");
+                    setSelectedLocationId(d.locationId || "");
                     setTab("enroll");
                     setError("");
                     setMessage("");
@@ -872,7 +937,7 @@ export default function HomeScreen() {
                   </Text>
 
                   <Text style={s.link}>
-                    Select for enrollment -&gt;
+                    {d.commissioningState === "ACTIVE" ? "View device ->" : "Select for commissioning ->"}
                   </Text>
                 </Pressable>
               ))
@@ -1067,6 +1132,24 @@ export default function HomeScreen() {
           <>
             <Text style={s.heading}>Node enrollment</Text>
 
+            <TextInput
+              style={s.input}
+              value={manualDeviceId}
+              onChangeText={setManualDeviceId}
+              placeholder="Node device ID (e.g. CG-PEND-...)"
+              autoCapitalize="characters"
+            />
+            <TextInput
+              style={s.input}
+              value={originalDeviceKey}
+              onChangeText={setOriginalDeviceKey}
+              placeholder="Original device key (only for deleted-record recovery)"
+              secureTextEntry
+              autoCapitalize="none"
+              autoCorrect={false}
+            />
+            <Text style={s.muted}>Enter the original 32-byte device key only if this node's backend credential was deleted. It is sent to the backend for encrypted storage and is never displayed back.</Text>
+
             {selected ? (
               <View style={s.card}>
                 <Text style={s.cardTitle}>
@@ -1081,6 +1164,22 @@ export default function HomeScreen() {
                 Select a device from the Devices tab first.
               </Text>
             )}
+
+            <Text style={s.heading}>Operating profile</Text>
+            <View style={s.row}>
+              <Btn label="ROOM" onPress={() => setNodeProfile("ROOM")} secondary={nodeProfile !== "ROOM"} />
+              <Btn label="WATER" onPress={() => setNodeProfile("WATER")} secondary={nodeProfile !== "WATER"} />
+            </View>
+            <Text style={s.muted}>{nodeProfile === "ROOM" ? "Room monitoring profile. Choose a room below." : "Water monitoring profile. Choose a water tank or utility area below."}</Text>
+            <Text style={s.heading}>Installation location</Text>
+            {locations.filter(x => nodeProfile === "ROOM" ? x.type === "ROOM" : x.type === "UTILITY_AREA").map(location => (
+              <Pressable key={location.locationId} onPress={() => setSelectedLocationId(location.locationId)} style={[s.card, selectedLocationId === location.locationId && s.selected]}>
+                <Text style={s.cardTitle}>{location.name}</Text>
+                <Text style={s.small}>{location.locationId}</Text>
+                <Text style={s.pill}>{selectedLocationId === location.locationId ? "SELECTED" : location.type}</Text>
+              </Pressable>
+            ))}
+            {!locations.some(x => nodeProfile === "ROOM" ? x.type === "ROOM" : x.type === "UTILITY_AREA") ? <Text style={s.empty}>No compatible locations exist. Create one in Locations first.</Text> : null}
 
             <TextInput
               style={s.input}
@@ -1100,7 +1199,7 @@ export default function HomeScreen() {
             <Btn
               label="Start enrollment"
               onPress={startEnrollment}
-              disabled={busy || !selected || !masterId.trim()}
+              disabled={busy || (!selected && !manualDeviceId.trim()) || (selected?.commissioningState === "ACTIVE") || !masterId.trim() || !bleIdentity || !bleDevice || !selectedLocationId}
             />
 
             {sessionId ? (
@@ -1121,7 +1220,7 @@ export default function HomeScreen() {
                   secondary
                 />
                 {sessionStatus?.status === "PENDING_APPROVAL" ? (
-                  <Btn label="Approve and activate in Room 101" onPress={approveAndActivateNode} disabled={busy} />
+                  <Btn label={`Approve ${nodeProfile} profile and location`} onPress={approveAndActivateNode} disabled={busy || !bleIdentity || !selectedLocationId || selected?.commissioningState === "ACTIVE"} />
                 ) : null}
 
                 <Btn
