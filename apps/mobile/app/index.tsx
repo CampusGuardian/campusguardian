@@ -27,6 +27,20 @@ const BLE_ID = "7b6d0002-8a2f-4c91-a6d3-5e4f2a1b0001";
 const BLE_STATE = "7b6d0003-8a2f-4c91-a6d3-5e4f2a1b0001";
 const BLE_PROVISION = "7b6d0004-8a2f-4c91-a6d3-5e4f2a1b0001";
 
+// Send a provisioning bundle as ordered BLE writes. 160 Base64 characters plus
+// the small frame header fits comfortably inside the negotiated MTU 247.
+async function writeProvisioningBundleInChunks(device: BlePeripheral, bundle: unknown) {
+  const encoded = btoa(JSON.stringify(bundle));
+  const chunkSize = 160;
+  const count = Math.ceil(encoded.length / chunkSize);
+  if (count < 1 || count > 32) throw new Error("Provisioning bundle exceeds BLE transfer limit");
+  for (let index = 0; index < count; index++) {
+    const fragment = encoded.slice(index * chunkSize, (index + 1) * chunkSize);
+    const frame = `CGP1|${index}|${count}|${fragment}`;
+    await device.writeCharacteristicWithResponseForService(BLE_SERVICE, BLE_PROVISION, btoa(frame));
+  }
+}
+
 const bleManager = new BleManager();
 
 const API_BASE = (
@@ -55,6 +69,15 @@ type Device = {
   locationId?: string | null;
   lastSeen?: string;
 };
+
+function hardwareLabel(value?: string | null): string {
+  const normalized = String(value || "").trim().toUpperCase().replace(/[\\s-]+/g, "_");
+  if (["ESP32_C3", "ESP32C3", "C3", "ESP32_C3_SUPERMINI", "ESP32C3SUPERMINI"].includes(normalized)) return "ESP32-C3 SuperMini";
+  if (["ESP32", "ESP32_DEVKIT_V1", "ESP32DEVKITV1"].includes(normalized)) return "ESP32 DevKit V1";
+  if (["ESP8266", "ESP8266_NODEMCU", "NODEMCU", "ESP8266EX"].includes(normalized)) return "ESP8266 NodeMCU";
+  if (!normalized || normalized === "UNKNOWN") return "Hardware unknown";
+  return String(value);
+}
 
 type Location = {
   locationId: string;
@@ -564,9 +587,8 @@ export default function HomeScreen() {
       }
       const connected = await bleDevice.isConnected() ? bleDevice : await bleDevice.connect({ timeout: 10000 });
       await connected.discoverAllServicesAndCharacteristics();
-      await connected.writeCharacteristicWithResponseForService(
-        BLE_SERVICE, BLE_PROVISION, btoa(JSON.stringify(bundle))
-      );
+      try { await connected.requestMTU(247); } catch (e) { throw new Error("BLE MTU negotiation failed; cannot safely transfer provisioning bundle"); }
+      await writeProvisioningBundleInChunks(connected, bundle);
       const stateChar = await connected.readCharacteristicForService(BLE_SERVICE, BLE_STATE);
       const stateText = stateChar.value ? atob(stateChar.value) : "";
       if (!stateText.startsWith("MASTER_KEY_INSTALLED;KEY_VERSION=1"))
@@ -624,6 +646,21 @@ export default function HomeScreen() {
 
     try {
       let oneTimeClaim = claimSecret.trim();
+      let provisioningBundle: any = null;
+      const pendingBundleStoreKey = `cg_pending_provision_${targetDeviceId}`;
+      const pendingClaimStoreKey = `cg_pending_claim_${targetDeviceId}`;
+      if (!oneTimeClaim && !originalDeviceKey.trim()) {
+        const savedClaim = await SecureStore.getItemAsync(pendingClaimStoreKey);
+        if (savedClaim) oneTimeClaim = savedClaim;
+        const savedBundle = await SecureStore.getItemAsync(pendingBundleStoreKey);
+        if (savedBundle) {
+          try {
+            const parsed = JSON.parse(savedBundle);
+            if (parsed?.deviceId === targetDeviceId && parsed?.deviceKey && parsed?.keyVersion)
+              provisioningBundle = parsed;
+          } catch {}
+        }
+      }
       if (originalDeviceKey.trim()) {
         const recovered = await request(
           `/admin/devices/${targetDeviceId}/restore-original-key`,
@@ -642,14 +679,79 @@ export default function HomeScreen() {
         if (!oneTimeClaim) throw new Error("Backend did not return a one-time claim after restoring the original key.");
         setMessage("Original device key verified and restored. Starting enrollment...");
       } else if (!oneTimeClaim) {
-        const claim = await request(`/admin/devices/${targetDeviceId}/reissue-claim`, token, {
-          method: "POST",
-          body: JSON.stringify({})
-        });
-        oneTimeClaim = claim?.data?.claimSecret || "";
+        if (!selected || selected.deviceId !== targetDeviceId)
+          throw new Error("Select the exact discovered node. Manual device IDs cannot be automatically adopted.");
+        if (selected.deviceRole !== "SENSING_NODE" || selected.commissioningState !== "UNCLAIMED")
+          throw new Error("Automatic enrollment requires an UNCLAIMED discovered sensing node.");
+        if (!selected.masterId || selected.masterId !== (masterId.trim() || "CG-MASTER-00001"))
+          throw new Error("The selected node is not associated with the selected Master. Refresh discovery and try again.");
+        const hardware = String(selected.hardwareFamily || "").toUpperCase();
+        if (!["ESP8266", "ESP32", "ESP32_C3"].includes(hardware))
+          throw new Error("Unknown or unsupported node hardware family. Refusing to guess the board type.");
+
+        // Reuse the exact existing PENDING credential if adoption already
+        // happened in an earlier attempt. The backend will refuse to issue a
+        // claim unless that same device ID has a matching pending credential.
+        let issued: any = null;
+        try {
+          issued = await request(`/admin/devices/${targetDeviceId}/reissue-claim`, token, {
+            method: "POST", body: JSON.stringify({})
+          });
+        } catch (claimError) {
+          const message = claimError instanceof Error ? claimError.message : String(claimError);
+          if (!message.toLowerCase().includes("no pending credential")) throw claimError;
+          issued = await request(`/admin/devices/${targetDeviceId}/adopt-discovered`, token, {
+            method: "POST",
+            body: JSON.stringify({ reason: `Admin-approved first credential adoption for ${hardware} sensing node` })
+          });
+        }
+        const issuedData = issued?.data || {};
+        provisioningBundle = issuedData.provisioningBundle || null;
+        oneTimeClaim = issuedData.claimSecret || issuedData.claimPayload?.claimSecret || "";
+        if (issuedData.deviceId !== targetDeviceId ||
+            provisioningBundle?.deviceId !== targetDeviceId ||
+            (issuedData.claimPayload && issuedData.claimPayload.deviceId !== targetDeviceId))
+          throw new Error("Backend credential/claim identity mismatch. Enrollment stopped.");
+        if (!provisioningBundle?.deviceKey || !provisioningBundle?.keyVersion || !oneTimeClaim)
+          throw new Error("Backend did not return the matching pending device key and claim. Enrollment stopped.");
+        await SecureStore.setItemAsync(pendingBundleStoreKey, JSON.stringify(provisioningBundle));
+        await SecureStore.setItemAsync(pendingClaimStoreKey, oneTimeClaim);
       }
 
       if (!oneTimeClaim) throw new Error("No one-time claim is available for this node.");
+
+      // Transfer the newly-created credential to the exact discovered node
+      // through the verified nearby Master BLE connection. Wait for the
+      // Master to report the node's EEPROM acknowledgement before creating
+      // the HMAC challenge session.
+      if (provisioningBundle) {
+        if (!selected || selected.deviceId !== targetDeviceId ||
+            selected.deviceRole !== "SENSING_NODE" ||
+            selected.masterId !== (masterId.trim() || "CG-MASTER-00001"))
+          throw new Error("Provisioning is restricted to the exact selected sensing node and its recorded Master association.");
+        const connected = bleDevice && (await bleDevice.isConnected())
+          ? bleDevice
+          : await bleDevice!.connect({ timeout: 10000 });
+        await connected.discoverAllServicesAndCharacteristics();
+        try { await connected.requestMTU(247); } catch (e) { throw new Error("BLE MTU negotiation failed; cannot safely transfer provisioning bundle"); }
+        await writeProvisioningBundleInChunks(connected, provisioningBundle);
+        let installed = false;
+        let lastState = "";
+        for (let attempt = 0; attempt < 40; attempt++) {
+          const stateChar = await connected.readCharacteristicForService(BLE_SERVICE, BLE_STATE);
+          lastState = stateChar.value ? atob(stateChar.value) : "";
+          if (lastState.startsWith(`NODE_KEY_INSTALLED;${targetDeviceId};KEY_VERSION=${provisioningBundle.keyVersion}`)) {
+            installed = true;
+            break;
+          }
+          if (lastState.startsWith("ERROR;")) throw new Error(`Master rejected node provisioning: ${lastState}`);
+          await new Promise(resolve => setTimeout(resolve, 500));
+        }
+        if (!installed)
+          throw new Error(`Node has not acknowledged EEPROM credential storage. Last Master state: ${lastState || "no status"}. Enrollment session was not created.`);
+        await SecureStore.deleteItemAsync(pendingBundleStoreKey);
+        setMessage("Node credential stored and acknowledged. Starting HMAC challenge...");
+      }
       const r = await request("/enrollment/sessions", token, {
         method: "POST",
         body: JSON.stringify({
@@ -660,6 +762,7 @@ export default function HomeScreen() {
       });
 
       const data = r.data || {};
+      await SecureStore.deleteItemAsync(pendingClaimStoreKey);
       setSessionId(data.sessionId || "");
       setSessionStatus(data);
       setClaimSecret("");
@@ -1020,7 +1123,7 @@ export default function HomeScreen() {
                   </View>
 
                   <Text style={s.muted}>
-                    {d.hardwareFamily || "Hardware unknown"} -{" "}
+                    {hardwareLabel(d.hardwareFamily)} -{" "}
                     {d.deviceRole || "Role unknown"} -{" "}
                     {d.nodeType || "Type unknown"}
                   </Text>
@@ -1245,7 +1348,7 @@ export default function HomeScreen() {
             {selected ? (
               <View style={s.card}>
                 <Text style={s.cardTitle}>{selected.deviceId}</Text>
-                <Text style={s.small}>Hardware: {selected.hardwareFamily || "Unknown"} · State: {selected.commissioningState || "Unknown"}</Text>
+                <Text style={s.small}>Hardware: {hardwareLabel(selected.hardwareFamily)} · State: {selected.commissioningState || "Unknown"}</Text>
                 <Text style={s.heading}>Latest authenticated readings</Text>
                 <Btn label="Refresh readings" onPress={() => loadDeviceTelemetry(selected.deviceId)} disabled={busy} secondary />
                 {latestDeviceTelemetry ? (
@@ -1313,7 +1416,7 @@ export default function HomeScreen() {
                   {selected.deviceId}
                 </Text>
                 <Text style={s.small}>
-                  {selected.hardwareFamily || "Hardware unknown"}
+                  {hardwareLabel(selected.hardwareFamily)}
                 </Text>
               </View>
             ) : (
