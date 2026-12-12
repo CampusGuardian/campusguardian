@@ -2,6 +2,7 @@
 import React, { useCallback, useEffect, useMemo, useState } from "react";
 import {
   ActivityIndicator,
+  Alert,
   FlatList,
   KeyboardAvoidingView,
   Platform,
@@ -132,6 +133,8 @@ export default function HomeScreen() {
   const [locations, setLocations] = useState<Location[]>([]);
 
   const [selected, setSelected] = useState<Device | null>(null);
+  const [latestDeviceTelemetry, setLatestDeviceTelemetry] = useState<any>(null);
+  const [deviceTelemetryHistory, setDeviceTelemetryHistory] = useState<any[]>([]);
   const [claimSecret, setClaimSecret] = useState("");
   const [manualDeviceId, setManualDeviceId] = useState("");
   const [originalDeviceKey, setOriginalDeviceKey] = useState("");
@@ -139,6 +142,7 @@ export default function HomeScreen() {
   const [masterCommissioning, setMasterCommissioning] = useState(false);
   const [nodeProfile, setNodeProfile] = useState<"ROOM" | "WATER">("ROOM");
   const [selectedLocationId, setSelectedLocationId] = useState("");
+  const [locationNameDrafts, setLocationNameDrafts] = useState<Record<string, string>>({});
 
   const [siteId, setSiteId] = useState("EXPO_SITE");
   const [siteName, setSiteName] = useState("Expo Site");
@@ -174,7 +178,7 @@ export default function HomeScreen() {
   const [bleState, setBleState] = useState("Not connected");
 
   const [tab, setTab] = useState<
-    "devices" | "locations" | "enroll" | "ble"
+    "devices" | "locations" | "enroll" | "edit" | "ble"
   >("devices");
 
   const [busy, setBusy] = useState(false);
@@ -681,6 +685,50 @@ export default function HomeScreen() {
     }
   };
 
+  const resetNodeEnrollment = async () => {
+    const targetDeviceId = selected?.deviceId || manualDeviceId.trim();
+    if (!targetDeviceId) {
+      setError("Select a node or enter its device ID first.");
+      return;
+    }
+    Alert.alert(
+      "Reset node enrollment?",
+      "This clears the node's backend assignment and enrollment sessions, but preserves its existing encrypted device key. The physical node key will not be changed.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Reset enrollment",
+          style: "destructive",
+          onPress: async () => {
+            setBusy(true);
+            setError("");
+            setMessage("");
+            try {
+              await request(`/admin/devices/${targetDeviceId}/reset-enrollment`, token, {
+                method: "POST",
+                body: JSON.stringify({ reason: "Administrator requested node re-enrollment while preserving the existing device credential" })
+              });
+              setClaimSecret("");
+              setSessionId("");
+              setSessionStatus(null);
+              await load(token);
+              const refreshed = await request("/registry/devices", token);
+              const item = (Array.isArray(refreshed?.data) ? refreshed.data : [])
+                .find((x: Device) => x.deviceId === targetDeviceId);
+              if (item) setSelected(item);
+              setManualDeviceId(targetDeviceId);
+              setMessage("Enrollment reset. Existing device key was preserved. Start enrollment to issue a fresh one-time claim.");
+            } catch (e) {
+              setError(e instanceof Error ? e.message : "Could not reset node enrollment");
+            } finally {
+              setBusy(false);
+            }
+          }
+        }
+      ]
+    );
+  };
+
   const checkEnrollment = async () => {
     if (!sessionId) return;
 
@@ -699,6 +747,58 @@ export default function HomeScreen() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const loadDeviceTelemetry = async (deviceId: string) => {
+    try {
+      const [latest, history] = await Promise.all([
+        request(`/devices/${encodeURIComponent(deviceId)}/telemetry/latest`, token),
+        request(`/devices/${encodeURIComponent(deviceId)}/telemetry?limit=20`, token)
+      ]);
+      setLatestDeviceTelemetry(latest?.data?.latestTelemetry || null);
+      setDeviceTelemetryHistory(Array.isArray(history?.data) ? history.data : []);
+    } catch (e) {
+      setLatestDeviceTelemetry(null);
+      setDeviceTelemetryHistory([]);
+      setError(e instanceof Error ? e.message : "Could not load device telemetry");
+    }
+  };
+
+  const saveDeviceEdits = async () => {
+    if (!selected) return;
+    const chosenLocation = locations.find(x => x.locationId === selectedLocationId);
+    if (!chosenLocation) { setError("Choose a valid installation location."); return; }
+    if (nodeProfile === "ROOM" && chosenLocation.type !== "ROOM") { setError("ROOM nodes must be assigned to a ROOM location."); return; }
+    if (nodeProfile === "WATER" && chosenLocation.type !== "UTILITY_AREA") { setError("WATER nodes must be assigned to a UTILITY_AREA location."); return; }
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await request(`/registry/devices/${selected.deviceId}`, token, {
+        method: "PATCH",
+        body: JSON.stringify({ nodeType: nodeProfile, locationId: selectedLocationId })
+      });
+      setMessage(result?.requiresReconfiguration
+        ? "Device details saved. Profile changed; device is CONFIGURING and must receive the matching hardware configuration before telemetry is accepted."
+        : "Device assignment saved.");
+      await load(token);
+      const fresh = await request(`/registry/devices`, token);
+      const updated = (fresh?.data || []).find((d: Device) => d.deviceId === selected.deviceId);
+      if (updated) setSelected(updated);
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not update device"); }
+    finally { setBusy(false); }
+  };
+
+  const renameLocation = async (location: Location) => {
+    const name = (locationNameDrafts[location.locationId] ?? location.name).trim();
+    if (name.length < 2) { setError("Location name must contain at least 2 characters."); return; }
+    setBusy(true); setError(""); setMessage("");
+    try {
+      await request(`/registry/locations/${location.locationId}`, token, {
+        method: "PATCH", body: JSON.stringify({ name })
+      });
+      setMessage(`Renamed ${location.locationId}. Device assignments were preserved.`);
+      await load(token);
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not rename location"); }
+    finally { setBusy(false); }
   };
 
   const approveAndActivateNode = async () => {
@@ -833,7 +933,7 @@ export default function HomeScreen() {
 
       <View style={s.tabs}>
         {(
-          ["devices", "locations", "enroll", "ble"] as const
+          ["devices", "locations", "enroll", "edit", "ble"] as const
         ).map(x => (
           <Pressable
             key={x}
@@ -852,7 +952,9 @@ export default function HomeScreen() {
                   ? "Locations"
                   : x === "enroll"
                     ? "Enroll node"
-                    : "Master BLE"}
+                    : x === "edit"
+                      ? "Edit device"
+                      : "Master BLE"}
             </Text>
           </Pressable>
         ))}
@@ -903,16 +1005,8 @@ export default function HomeScreen() {
               </Text>
             ) : (
               devices.map(d => (
-                <Pressable
+                <View
                   key={d.deviceId}
-                  onPress={() => {
-                    setSelected(d);
-                    setNodeProfile(d.nodeType === "WATER" ? "WATER" : "ROOM");
-                    setSelectedLocationId(d.locationId || "");
-                    setTab("enroll");
-                    setError("");
-                    setMessage("");
-                  }}
                   style={[
                     s.card,
                     selected?.deviceId === d.deviceId && s.selected
@@ -936,10 +1030,25 @@ export default function HomeScreen() {
                     {d.locationId || "Unassigned"}
                   </Text>
 
-                  <Text style={s.link}>
-                    {d.commissioningState === "ACTIVE" ? "View device ->" : "Select for commissioning ->"}
-                  </Text>
-                </Pressable>
+                  <View style={s.row}>
+                    <Pressable onPress={() => {
+                      setSelected(d);
+                      setNodeProfile(d.nodeType === "WATER" ? "WATER" : "ROOM");
+                      setSelectedLocationId(d.locationId || "");
+                      setLatestDeviceTelemetry(null);
+                      setDeviceTelemetryHistory([]);
+                      loadDeviceTelemetry(d.deviceId);
+                      setTab("edit");
+                      setError("");
+                      setMessage("");
+                    }}>
+                      <Text style={s.link}>Edit device</Text>
+                    </Pressable>
+                    <Pressable onPress={() => { setSelected(d); setNodeProfile(d.nodeType === "WATER" ? "WATER" : "ROOM"); setSelectedLocationId(d.locationId || ""); setTab("enroll"); setError(""); setMessage(""); }}>
+                      <Text style={s.link}>Open commissioning -&gt;</Text>
+                    </Pressable>
+                  </View>
+                </View>
               ))
             )}
           </>
@@ -1116,15 +1225,63 @@ export default function HomeScreen() {
 
             {locations.map(location => (
               <View key={location.locationId} style={s.card}>
-                <Text style={s.cardTitle}>{location.name}</Text>
-                <Text style={s.small}>
-                  {location.locationId} - {location.type}
-                </Text>
-                <Text style={s.small}>
-                  Parent: {location.parentLocationId || "None"}
-                </Text>
+                <Text style={s.small}>{location.locationId} - {location.type}</Text>
+                <TextInput
+                  style={s.input}
+                  value={locationNameDrafts[location.locationId] ?? location.name}
+                  onChangeText={value => setLocationNameDrafts(prev => ({ ...prev, [location.locationId]: value }))}
+                  placeholder="Location display name"
+                />
+                <Text style={s.small}>Parent: {location.parentLocationId || "None"}</Text>
+                <Btn label="Save location name" onPress={() => renameLocation(location)} disabled={busy} secondary />
               </View>
             ))}
+          </>
+        ) : null}
+
+        {tab === "edit" ? (
+          <>
+            <Text style={s.heading}>Edit registered node</Text>
+            {selected ? (
+              <View style={s.card}>
+                <Text style={s.cardTitle}>{selected.deviceId}</Text>
+                <Text style={s.small}>Hardware: {selected.hardwareFamily || "Unknown"} · State: {selected.commissioningState || "Unknown"}</Text>
+                <Text style={s.heading}>Latest authenticated readings</Text>
+                <Btn label="Refresh readings" onPress={() => loadDeviceTelemetry(selected.deviceId)} disabled={busy} secondary />
+                {latestDeviceTelemetry ? (
+                  <View style={s.card}>
+                    {Object.entries(latestDeviceTelemetry).filter(([key]) => !["sequence", "bootId", "bootCounter", "serverReceivedAt", "receivedAt"].includes(key)).map(([key, value]) => (
+                      <Text key={key} style={s.small}>{key}: {String(value ?? "N/A")}</Text>
+                    ))}
+                    <Text style={s.small}>Sequence: {latestDeviceTelemetry.sequence ?? "-"}</Text>
+                    <Text style={s.small}>Received: {latestDeviceTelemetry.serverReceivedAt || "-"}</Text>
+                  </View>
+                ) : <Text style={s.empty}>No authenticated telemetry stored yet. Heartbeats update online status but do not create sensor readings.</Text>}
+                <Text style={s.heading}>Recent telemetry history</Text>
+                {deviceTelemetryHistory.slice(0, 5).map((record: any) => (
+                  <View key={record._id || `${record.bootId}-${record.sequence}`} style={s.card}>
+                    <Text style={s.small}>Sequence {record.sequence} · {record.serverReceivedAt ? new Date(record.serverReceivedAt).toLocaleString() : "time unavailable"}</Text>
+                    <Text style={s.small}>{JSON.stringify(record.readings || {})}</Text>
+                  </View>
+                ))}
+                {deviceTelemetryHistory.length === 0 ? <Text style={s.empty}>No telemetry history has been stored.</Text> : null}
+                <Text style={s.heading}>Node profile</Text>
+                <View style={s.row}>
+                  <Btn label="ROOM" onPress={() => setNodeProfile("ROOM")} secondary={nodeProfile !== "ROOM"} />
+                  <Btn label="WATER" onPress={() => setNodeProfile("WATER")} secondary={nodeProfile !== "WATER"} />
+                </View>
+                <Text style={s.heading}>Assigned location</Text>
+                {locations.filter(x => nodeProfile === "ROOM" ? x.type === "ROOM" : x.type === "UTILITY_AREA").map(location => (
+                  <Pressable key={location.locationId} onPress={() => setSelectedLocationId(location.locationId)} style={[s.card, selectedLocationId === location.locationId && s.selected]}>
+                    <Text style={s.cardTitle}>{location.name}</Text>
+                    <Text style={s.small}>{location.locationId}</Text>
+                  </Pressable>
+                ))}
+                <Text style={s.muted}>Changing ROOM/WATER profile puts the device into CONFIGURING. The physical firmware must be configured and verified before it can become ACTIVE again.</Text>
+                <Btn label={busy ? "Saving..." : "Save device changes"} onPress={saveDeviceEdits} disabled={busy || !selectedLocationId} />
+                <Btn label="Open commissioning workflow" onPress={() => setTab("enroll")} secondary />
+              </View>
+            ) : <Text style={s.empty}>Select a device from the Devices tab first.</Text>}
           </>
         ) : null}
 
@@ -1194,6 +1351,13 @@ export default function HomeScreen() {
               value={masterId}
               onChangeText={setMasterId}
               placeholder="Master ID"
+            />
+
+            <Btn
+              label="Reset enrollment (preserve device key)"
+              onPress={resetNodeEnrollment}
+              disabled={busy || (!selected && !manualDeviceId.trim())}
+              secondary
             />
 
             <Btn
