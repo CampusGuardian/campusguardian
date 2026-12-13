@@ -1,4 +1,5 @@
 
+import { router } from "expo-router";
 import React, { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   ActivityIndicator,
@@ -1327,7 +1328,7 @@ export default function HomeScreen() {
         {([
           ["overview", "Overview"], ["spaces", "Rooms"], ["monitor", "Monitor"], ["alerts", "Alerts"],
           ["report", "Report issue"], ["maintenance", "Maintenance"], ["devices", "Devices"],
-          ["locations", "Locations"], ["enroll", "Enroll"], ["ble", "Master BLE"], ["profile", "Profile"]
+          ["locations", "Locations"], ["enroll", "Enroll"], ["ble", "Master BLE"], ["profile", "Profile"], ["washingDemo", "Washing Demo"]
         ] as const).filter(([x]) => {
           const globalAdmin = user.role === "ADMIN" && user.scope?.global === true;
           if (["devices", "locations", "enroll", "ble"].includes(x)) return globalAdmin;
@@ -1335,7 +1336,7 @@ export default function HomeScreen() {
           if (x === "maintenance") return ["MAINTENANCE_WORKER", "MANAGER", "ADMIN", "RESIDENT"].includes(user.role);
           return true;
         }).map(([x, label]) => (
-          <Pressable key={x} onPress={() => setTab(x)} style={[s.tab, tab === x && s.tabOn]}>
+          <Pressable key={x} onPress={() => x === "washingDemo" ? router.push("/washing-machine") : setTab(x)} style={[s.tab, tab === x && s.tabOn]}>
             <Text style={[s.tabText, tab === x && s.tabTextOn]}>{label}</Text>
           </Pressable>
         ))}
