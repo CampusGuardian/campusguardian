@@ -3,14 +3,22 @@
   "version": "1.0.0",
   "private": true,
   "packageManager": "pnpm@9.15.4",
-  "engines": { "node": ">=20.11.0" },
+  "engines": {
+    "node": ">=20.11.0"
+  },
   "scripts": {
     "dev:api": "pnpm --filter @campus-guardian/api dev",
     "dev:web": "pnpm --filter @campus-guardian/web dev",
     "dev:mobile": "pnpm --filter @campus-guardian/mobile start",
     "build:web": "pnpm --filter @campus-guardian/web build",
     "typecheck": "pnpm --recursive typecheck",
-    "test:api": "pnpm --filter @campus-guardian/api test"
+    "test:api": "pnpm --filter @campus-guardian/api test",
+    "build:api": "pnpm --filter @campus-guardian/api build",
+    "typecheck:api": "pnpm --filter @campus-guardian/api typecheck",
+    "typecheck:web": "pnpm --filter @campus-guardian/web typecheck",
+    "typecheck:mobile": "pnpm --filter @campus-guardian/mobile typecheck",
+    "typecheck:contracts": "pnpm --filter @campus-guardian/contracts typecheck",
+    "verify:release": "pnpm typecheck && pnpm test:api && pnpm build:api && pnpm build:web"
   },
   "devDependencies": {
     "typescript": "^5.7.3"
