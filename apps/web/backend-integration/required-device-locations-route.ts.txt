@@ -1,0 +1,17 @@
+// Required by the web client at GET /api/v1/devices/locations.
+// This route is included in the Campus Guardian App Operations Expansion v2 backend.
+// Add to src/routes/deviceRoutes.ts if your currently deployed API lacks it.
+
+import { Location } from "../models/Location";
+
+// deviceRoutes already has authenticate middleware and imports deviceScopeFilter.
+deviceRoutes.get("/locations", async (req, res) => {
+  const locations = await Location.find({
+    status: "ACTIVE",
+    ...deviceScopeFilter(req.auth!),
+  })
+    .sort({ path: 1 })
+    .limit(500)
+    .lean();
+  res.json({ data: locations });
+});

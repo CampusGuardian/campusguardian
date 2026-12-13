@@ -56,6 +56,7 @@ type User = {
   email: string;
   displayName?: string;
   role: string;
+  scope?: { global?: boolean; siteIds?: string[]; buildingIds?: string[]; floorIds?: string[]; locationIds?: string[] };
 };
 
 type Device = {
@@ -71,6 +72,11 @@ type Device = {
   siteId?: string;
   buildingId?: string;
   floorId?: string;
+  displayName?: string;
+  firmwareVersion?: string | null;
+  protocolVersion?: string | null;
+  sensors?: any[];
+  capabilities?: any[];
 };
 
 type TelemetrySnapshot = {
@@ -93,12 +99,15 @@ type TelemetrySnapshot = {
 type Incident = {
   incidentId: string; title: string; description?: string; category?: string;
   severity?: string; status?: string; locationId?: string; deviceId?: string;
-  createdAt?: string; isSimulated?: boolean;
+  createdAt?: string; isSimulated?: boolean; timeline?: any[]; evidence?: any[];
+  resolutionSummary?: string | null;
 };
 
 type MaintenanceTicket = {
   ticketId: string; title: string; description?: string; priority?: string;
   status?: string; locationId?: string; dueAt?: string; createdAt?: string;
+  incidentId?: string; assignedTo?: string | null; workEntries?: any[]; transitions?: any[];
+  resolutionSummary?: string | null;
 };
 
 type Location = {
@@ -196,6 +205,15 @@ export default function HomeScreen() {
   const [historyByDevice, setHistoryByDevice] = useState<Record<string, any[]>>({});
   const [incidents, setIncidents] = useState<Incident[]>([]);
   const [tickets, setTickets] = useState<MaintenanceTicket[]>([]);
+  const [selectedIncident, setSelectedIncident] = useState<Incident | null>(null);
+  const [incidentReason, setIncidentReason] = useState("");
+  const [selectedTicket, setSelectedTicket] = useState<MaintenanceTicket | null>(null);
+  const [ticketNote, setTicketNote] = useState("");
+  const [ticketReason, setTicketReason] = useState("");
+  const [purgeConfirmId, setPurgeConfirmId] = useState("");
+  const [purgeReason, setPurgeReason] = useState("Remove test node so this physical device can be registered again.");
+  const [deviceAudit, setDeviceAudit] = useState<any[]>([]);
+  const [spacesFilter, setSpacesFilter] = useState<"ALL" | "ROOM" | "UTILITY_AREA">("ALL");
   const [monitorDeviceId, setMonitorDeviceId] = useState("");
   const [opsUpdatedAt, setOpsUpdatedAt] = useState("");
   const [reportTitle, setReportTitle] = useState("");
@@ -246,7 +264,7 @@ export default function HomeScreen() {
   const [bleState, setBleState] = useState("Not connected");
 
   const [tab, setTab] = useState<
-    "overview" | "monitor" | "alerts" | "report" | "maintenance" | "devices" | "locations" | "enroll" | "ble"
+    "overview" | "spaces" | "monitor" | "alerts" | "report" | "maintenance" | "devices" | "locations" | "enroll" | "ble" | "profile"
   >("overview");
 
   const [busy, setBusy] = useState(false);
@@ -279,9 +297,11 @@ export default function HomeScreen() {
   }, []);
 
   const load = useCallback(async (t: string) => {
+    // Use the authenticated, scope-filtered read APIs for every role. Global
+    // admins still receive the full registry; other roles only receive their scope.
     const [d, l] = await Promise.all([
-      request("/registry/devices", t),
-      request("/registry/locations", t)
+      request("/devices", t),
+      request("/devices/locations", t)
     ]);
     const nextDevices = Array.isArray(d?.data) ? d.data : [];
     devicesRef.current = nextDevices;
@@ -1031,6 +1051,132 @@ export default function HomeScreen() {
     }
   };
 
+  const openIncident = async (incident: Incident) => {
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await request(`/incidents/${encodeURIComponent(incident.incidentId)}`, token);
+      setSelectedIncident(result.data || incident);
+      setIncidentReason("");
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not load incident details"); }
+    finally { setBusy(false); }
+  };
+
+  const runIncidentAction = async (action: "acknowledge" | "start" | "resolve" | "verify" | "close" | "reopen", passed?: boolean) => {
+    if (!selectedIncident) return;
+    if (["resolve", "close", "reopen"].includes(action) && incidentReason.trim().length < 3) {
+      setError("Enter a reason of at least 3 characters before this action.");
+      return;
+    }
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const body: any = {};
+      if (incidentReason.trim()) body.reason = incidentReason.trim();
+      if (action === "verify") body.passed = passed;
+      const result = await request(`/incidents/${encodeURIComponent(selectedIncident.incidentId)}/${action}`, token, {
+        method: "POST", body: JSON.stringify(body)
+      });
+      setSelectedIncident(result.data || selectedIncident);
+      setIncidentReason("");
+      await loadOperational(token);
+      setMessage(`Incident ${action} action completed.`);
+    } catch (e) { setError(e instanceof Error ? e.message : `Could not ${action} incident`); }
+    finally { setBusy(false); }
+  };
+
+  const openTicket = async (ticket: MaintenanceTicket) => {
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await request(`/maintenance/tickets/${encodeURIComponent(ticket.ticketId)}`, token);
+      setSelectedTicket(result.data || ticket);
+      setTicketNote("");
+      setTicketReason("");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not load work order details");
+    } finally { setBusy(false); }
+  };
+
+  const addTicketNote = async () => {
+    if (!selectedTicket || ticketNote.trim().length < 2) return;
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const result = await request(`/maintenance/tickets/${encodeURIComponent(selectedTicket.ticketId)}/entries`, token, {
+        method: "POST",
+        body: JSON.stringify({ text: ticketNote.trim(), kind: "WORK" })
+      });
+      setSelectedTicket(result.data || selectedTicket);
+      setTicketNote("");
+      await loadOperational(token);
+      setMessage("Work update added to the ticket timeline.");
+    } catch (e) { setError(e instanceof Error ? e.message : "Could not add work update"); }
+    finally { setBusy(false); }
+  };
+
+  const runTicketAction = async (action: "start" | "block" | "resolve" | "verify" | "close" | "reopen", passed?: boolean) => {
+    if (!selectedTicket) return;
+    if (["block", "resolve", "reopen"].includes(action) && ticketReason.trim().length < 3) {
+      setError("Enter a reason of at least 3 characters before this action.");
+      return;
+    }
+    setBusy(true); setError(""); setMessage("");
+    try {
+      const body: any = {};
+      if (ticketReason.trim()) body.reason = ticketReason.trim();
+      if (action === "verify") body.passed = passed;
+      const result = await request(`/maintenance/tickets/${encodeURIComponent(selectedTicket.ticketId)}/${action}`, token, {
+        method: "POST", body: JSON.stringify(body)
+      });
+      setSelectedTicket(result.data || selectedTicket);
+      setTicketReason("");
+      await loadOperational(token);
+      setMessage(`Work order ${action} action completed.`);
+    } catch (e) { setError(e instanceof Error ? e.message : `Could not ${action} work order`); }
+    finally { setBusy(false); }
+  };
+
+  const purgeSelectedDevice = async () => {
+    if (!selected) return;
+    if (purgeConfirmId.trim() !== selected.deviceId) {
+      setError("Type the exact device ID to confirm permanent deletion.");
+      return;
+    }
+    if (purgeReason.trim().length < 8) {
+      setError("Enter a deletion reason of at least 8 characters.");
+      return;
+    }
+    Alert.alert(
+      "Permanently delete node?",
+      `This removes the device registry record and its device-linked credentials, enrollment records, telemetry, incidents and maintenance data. This cannot be undone. It does NOT erase the physical board's EEPROM. Continue with ${selected.deviceId}?`,
+      [
+        { text: "Cancel", style: "cancel" },
+        { text: "Permanently delete", style: "destructive", onPress: async () => {
+          setBusy(true); setError(""); setMessage("");
+          try {
+            const result = await request(`/registry/devices/${encodeURIComponent(selected.deviceId)}/purge`, token, {
+              method: "POST",
+              body: JSON.stringify({ confirmDeviceId: purgeConfirmId.trim(), reason: purgeReason.trim() })
+            });
+            setSelected(null); setPurgeConfirmId(""); setDeviceAudit([]);
+            await load(token);
+            setMessage(`Node permanently deleted. Database records removed: ${JSON.stringify(result?.data?.deleted || {})}. Hardware EEPROM was not erased.`);
+          } catch (e) { setError(e instanceof Error ? e.message : "Permanent deletion failed"); }
+          finally { setBusy(false); }
+        }}
+      ]
+    );
+  };
+
+  const openDeviceAudit = async (device: Device) => {
+    setSelected(device); setPurgeConfirmId(""); setDeviceAudit([]);
+    setBusy(true); setError("");
+    try {
+      const result = await request(`/registry/devices/${encodeURIComponent(device.deviceId)}/audit`, token);
+      setDeviceAudit(Array.isArray(result?.data) ? result.data : []);
+    } catch (e) {
+      // Audit is global-admin only; the device detail itself remains available.
+      setError(e instanceof Error ? e.message : "Device audit is unavailable for this role");
+    } finally { setBusy(false); }
+  };
+
   const acknowledgeIncident = async (incidentId: string) => {
     setBusy(true); setError(""); setMessage("");
     try {
@@ -1129,7 +1275,7 @@ export default function HomeScreen() {
           behavior={Platform.OS === "ios" ? "padding" : undefined}
         >
           <Text style={s.title}>Campus Guardian</Text>
-          <Text style={s.muted}>Admin sign in</Text>
+          <Text style={s.muted}>Secure sign in · role-based access</Text>
 
           <TextInput
             value={email}
@@ -1179,10 +1325,16 @@ export default function HomeScreen() {
 
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.tabs}>
         {([
-          ["overview", "Overview"], ["monitor", "Monitor"], ["alerts", "Alerts"],
+          ["overview", "Overview"], ["spaces", "Rooms"], ["monitor", "Monitor"], ["alerts", "Alerts"],
           ["report", "Report issue"], ["maintenance", "Maintenance"], ["devices", "Devices"],
-          ["locations", "Locations"], ["enroll", "Enroll"], ["ble", "Master BLE"]
-        ] as const).map(([x, label]) => (
+          ["locations", "Locations"], ["enroll", "Enroll"], ["ble", "Master BLE"], ["profile", "Profile"]
+        ] as const).filter(([x]) => {
+          const globalAdmin = user.role === "ADMIN" && user.scope?.global === true;
+          if (["devices", "locations", "enroll", "ble"].includes(x)) return globalAdmin;
+          if (x === "spaces") return true;
+          if (x === "maintenance") return ["MAINTENANCE_WORKER", "MANAGER", "ADMIN", "RESIDENT"].includes(user.role);
+          return true;
+        }).map(([x, label]) => (
           <Pressable key={x} onPress={() => setTab(x)} style={[s.tab, tab === x && s.tabOn]}>
             <Text style={[s.tabText, tab === x && s.tabTextOn]}>{label}</Text>
           </Pressable>
@@ -1250,6 +1402,37 @@ export default function HomeScreen() {
           </>
         ) : null}
 
+        {tab === "spaces" ? (
+          <>
+            <Text style={s.heading}>Rooms & infrastructure</Text>
+            <Text style={s.muted}>Locations and device health visible within your assigned access scope.</Text>
+            <View style={s.row}>
+              {(["ALL", "ROOM", "UTILITY_AREA"] as const).map(kind => (
+                <Btn key={kind} label={kind === "ALL" ? "All" : kind === "ROOM" ? "Rooms" : "Water areas"} secondary={spacesFilter !== kind} onPress={() => setSpacesFilter(kind)} />
+              ))}
+            </View>
+            {locations.filter(x => spacesFilter === "ALL" || x.type === spacesFilter).map(location => {
+              const scopedDevices = devices.filter(d => d.locationId === location.locationId);
+              const openIssues = incidents.filter(i => i.locationId === location.locationId && !["RESOLVED", "CLOSED"].includes(i.status || ""));
+              return (
+                <View key={location.locationId} style={s.card}>
+                  <View style={s.row}><Text style={s.cardTitle}>{location.name}</Text><Text style={s.pill}>{location.type}</Text></View>
+                  <Text style={s.small}>{location.locationId} · {location.parentLocationId || "Top level"}</Text>
+                  <View style={s.stats}>
+                    <View style={s.stat}><Text style={s.statNum}>{scopedDevices.length}</Text><Text style={s.muted}>DEVICES</Text></View>
+                    <View style={s.stat}><Text style={s.statNum}>{scopedDevices.filter(d => d.status === "ONLINE").length}</Text><Text style={s.muted}>ONLINE</Text></View>
+                    <View style={s.stat}><Text style={s.statNum}>{openIssues.length}</Text><Text style={s.muted}>OPEN ISSUES</Text></View>
+                  </View>
+                  {scopedDevices.map(d => <Pressable key={d.deviceId} onPress={() => openMonitor(d)} style={s.historyRow}>
+                    <Text style={s.cardTitle}>{d.deviceId}</Text><Text style={s.small}>{d.status || "UNKNOWN"} · {d.nodeType || "—"}</Text>
+                  </Pressable>)}
+                </View>
+              );
+            })}
+            {locations.length === 0 ? <Text style={s.empty}>No locations are available in your assigned scope.</Text> : null}
+          </>
+        ) : null}
+
         {tab === "monitor" ? (
           <>
             <Text style={s.heading}>Live monitoring</Text>
@@ -1299,7 +1482,28 @@ export default function HomeScreen() {
               <Text style={s.small}>State: {i.status || "UNKNOWN"} · {displayTime(i.createdAt)}</Text>
               {i.isSimulated ? <Text style={s.warningText}>SIMULATED / DEMO INCIDENT</Text> : null}
               {i.status === "OPEN" && ["MAINTENANCE_WORKER", "MANAGER", "ADMIN"].includes(user.role) ? <Btn label={busy ? "Working..." : "Acknowledge incident"} onPress={() => acknowledgeIncident(i.incidentId)} disabled={busy} secondary /> : null}
+              <Btn label="View incident details" onPress={() => openIncident(i)} secondary />
             </View>)}
+            {selectedIncident ? (
+              <View style={s.card}>
+                <View style={s.row}><Text style={s.heading}>Incident details</Text><Pressable onPress={() => setSelectedIncident(null)}><Text style={s.link}>Close</Text></Pressable></View>
+                <Text style={s.cardTitle}>{selectedIncident.title}</Text>
+                <Text style={s.small}>{selectedIncident.incidentId} · {selectedIncident.status || "UNKNOWN"} · {selectedIncident.severity || "UNSPECIFIED"}</Text>
+                <Text style={s.muted}>{selectedIncident.description || "No description supplied."}</Text>
+                <Text style={s.small}>Location: {locationName(selectedIncident.locationId)} · Device: {selectedIncident.deviceId || "Not linked"}</Text>
+                {selectedIncident.isSimulated ? <Text style={s.warningText}>SIMULATED / DEMO INCIDENT</Text> : null}
+                <Text style={s.heading}>Action reason</Text>
+                <TextInput style={s.input} value={incidentReason} onChangeText={setIncidentReason} placeholder="Required for resolve / reopen" placeholderTextColor="#718096" />
+                {selectedIncident.status === "OPEN" && ["MAINTENANCE_WORKER", "MANAGER", "ADMIN"].includes(user.role) ? <Btn label="Acknowledge" onPress={() => runIncidentAction("acknowledge")} disabled={busy} secondary /> : null}
+                {["ACKNOWLEDGED", "ASSIGNED", "REOPENED"].includes(selectedIncident.status || "") && ["MAINTENANCE_WORKER", "MANAGER", "ADMIN"].includes(user.role) ? <Btn label="Start investigation" onPress={() => runIncidentAction("start")} disabled={busy} /> : null}
+                {["IN_PROGRESS", "ASSIGNED", "ACKNOWLEDGED"].includes(selectedIncident.status || "") && ["MAINTENANCE_WORKER", "MANAGER", "ADMIN"].includes(user.role) ? <Btn label="Resolve incident" onPress={() => runIncidentAction("resolve")} disabled={busy || incidentReason.trim().length < 3} /> : null}
+                {["MANAGER", "ADMIN"].includes(user.role) && selectedIncident.status === "RESOLVED" ? <View style={s.row}><Btn label="Verify passed" onPress={() => runIncidentAction("verify", true)} disabled={busy} /><Btn label="Verify failed" onPress={() => runIncidentAction("verify", false)} disabled={busy} secondary /></View> : null}
+                {["MANAGER", "ADMIN"].includes(user.role) && selectedIncident.status === "RESOLVED" ? <Btn label="Close incident" onPress={() => runIncidentAction("close")} disabled={busy} secondary /> : null}
+                {["MANAGER", "ADMIN"].includes(user.role) && ["CLOSED", "RESOLVED"].includes(selectedIncident.status || "") ? <Btn label="Reopen incident" onPress={() => runIncidentAction("reopen")} disabled={busy || incidentReason.trim().length < 3} secondary /> : null}
+                <Text style={s.heading}>Incident timeline</Text>
+                {(selectedIncident.timeline || []).slice().reverse().map((event, index) => <View key={`incident-${index}`} style={s.historyRow}><Text style={s.cardTitle}>{event.action} · {event.fromState || "—"} → {event.toState || "—"}</Text><Text style={s.small}>{displayTime(event.occurredAt)}{event.reason ? ` · ${event.reason}` : ""}</Text></View>)}
+              </View>
+            ) : null}
             {incidents.length === 0 ? <Text style={s.empty}>No incident records are currently available.</Text> : null}
           </>
         ) : null}
@@ -1328,13 +1532,44 @@ export default function HomeScreen() {
           <>
             <Text style={s.heading}>Maintenance work orders</Text>
             <Text style={s.muted}>Track work order state and due dates. Actions are only shown when supported by the backend and the signed-in role.</Text>
-            {tickets.map(t => <View key={t.ticketId} style={s.card}>
+            {tickets.map(t => <Pressable key={t.ticketId} onPress={() => openTicket(t)} style={[s.card, selectedTicket?.ticketId === t.ticketId && s.selected]}>
               <View style={s.row}><Text style={s.cardTitle}>{t.title}</Text><Text style={t.priority === "CRITICAL" || t.priority === "HIGH" ? s.warningText : s.pill}>{t.priority || "NORMAL"}</Text></View>
               <Text style={s.small}>{t.ticketId} · {t.status || "UNKNOWN"}</Text>
               <Text style={s.muted}>{t.description || "No description supplied."}</Text>
               <Text style={s.small}>Location: {locationName(t.locationId)}</Text>
               <Text style={s.small}>Due: {displayTime(t.dueAt)} · Created: {displayTime(t.createdAt)}</Text>
-            </View>)}
+              <Text style={s.link}>Open work order details →</Text>
+            </Pressable>)}
+            {selectedTicket ? (
+              <View style={s.card}>
+                <View style={s.row}><Text style={s.heading}>Work order details</Text><Pressable onPress={() => setSelectedTicket(null)}><Text style={s.link}>Close</Text></Pressable></View>
+                <Text style={s.cardTitle}>{selectedTicket.title}</Text>
+                <Text style={s.small}>{selectedTicket.ticketId} · {selectedTicket.status || "UNKNOWN"} · {selectedTicket.priority || "NORMAL"}</Text>
+                <Text style={s.muted}>{selectedTicket.description || "No description supplied."}</Text>
+                <Text style={s.small}>Incident: {selectedTicket.incidentId || "Not linked"} · Assigned user: {selectedTicket.assignedTo || "Unassigned"}</Text>
+                <Text style={s.heading}>Work update</Text>
+                <TextInput style={[s.input, { minHeight: 76, textAlignVertical: "top" }]} multiline value={ticketNote} onChangeText={setTicketNote} placeholder="Record work performed, observations or blockers..." placeholderTextColor="#718096" />
+                <Btn label={busy ? "Saving..." : "Add work update"} onPress={addTicketNote} disabled={busy || ticketNote.trim().length < 2} />
+                <Text style={s.heading}>Action reason</Text>
+                <TextInput style={s.input} value={ticketReason} onChangeText={setTicketReason} placeholder="Required for block / resolve / reopen" placeholderTextColor="#718096" />
+                <View style={s.row}>
+                  {["OPEN", "ASSIGNED", "REOPENED"].includes(selectedTicket.status || "") ? <Btn label="Start work" onPress={() => runTicketAction("start")} disabled={busy} /> : null}
+                  {["ASSIGNED", "IN_PROGRESS"].includes(selectedTicket.status || "") ? <Btn label="Block" onPress={() => runTicketAction("block")} disabled={busy || ticketReason.trim().length < 3} secondary /> : null}
+                  {["IN_PROGRESS", "BLOCKED", "REOPENED"].includes(selectedTicket.status || "") ? <Btn label="Resolve" onPress={() => runTicketAction("resolve")} disabled={busy || ticketReason.trim().length < 3} /> : null}
+                </View>
+                {["MANAGER", "ADMIN"].includes(user.role) && ["RESOLVED", "VERIFICATION_FAILED"].includes(selectedTicket.status || "") ? (
+                  <View style={s.row}>
+                    <Btn label="Verify passed" onPress={() => runTicketAction("verify", true)} disabled={busy} />
+                    <Btn label="Verify failed" onPress={() => runTicketAction("verify", false)} disabled={busy} secondary />
+                  </View>
+                ) : null}
+                {["MANAGER", "ADMIN"].includes(user.role) && selectedTicket.status === "RESOLVED" ? <Btn label="Close ticket" onPress={() => runTicketAction("close")} disabled={busy} secondary /> : null}
+                {["MANAGER", "ADMIN"].includes(user.role) && ["CLOSED", "RESOLVED"].includes(selectedTicket.status || "") ? <Btn label="Reopen ticket" onPress={() => runTicketAction("reopen")} disabled={busy || ticketReason.trim().length < 3} secondary /> : null}
+                <Text style={s.heading}>Work history</Text>
+                {(selectedTicket.workEntries || []).slice().reverse().map((entry, index) => <View key={`work-${index}`} style={s.historyRow}><Text style={s.small}>{entry.kind || "NOTE"} · {displayTime(entry.occurredAt)}</Text><Text style={s.cardTitle}>{entry.text}</Text></View>)}
+                {(selectedTicket.transitions || []).slice().reverse().map((entry, index) => <View key={`transition-${index}`} style={s.historyRow}><Text style={s.small}>{entry.action} · {entry.fromState || "—"} → {entry.toState || "—"}</Text><Text style={s.small}>{displayTime(entry.occurredAt)}{entry.reason ? ` · ${entry.reason}` : ""}</Text></View>)}
+              </View>
+            ) : null}
             {tickets.length === 0 ? <Text style={s.empty}>No maintenance work orders returned for your account.</Text> : null}
           </>
         ) : null}
@@ -1413,6 +1648,51 @@ export default function HomeScreen() {
                 </Pressable>
               ))
             )}
+            {selected ? (
+              <View style={s.card}>
+                <Text style={s.heading}>Selected node management</Text>
+                <Text style={s.cardTitle}>{selected.deviceId}</Text>
+                <Text style={s.small}>{selected.hardwareFamily || "Unknown hardware"} · {selected.commissioningState || "UNKNOWN"} · Master: {selected.masterId || "Unassigned"}</Text>
+                <Text style={s.small}>Location: {locationName(selected.locationId)} · Last seen: {displayTime(selected.lastSeen)}</Text>
+                <Btn label="Open enrollment / recovery tools" onPress={() => { setManualDeviceId(selected.deviceId); setNodeProfile(selected.nodeType === "WATER" ? "WATER" : "ROOM"); setSelectedLocationId(selected.locationId || ""); setTab("enroll"); }} secondary />
+                <Btn label="View device audit" onPress={() => openDeviceAudit(selected)} secondary disabled={busy} />
+                {deviceAudit.map((event, index) => <View key={`${event._id || index}`} style={s.historyRow}><Text style={s.cardTitle}>{event.action}</Text><Text style={s.small}>{displayTime(event.occurredAt)} · {event.reason || "No reason"}</Text></View>)}
+                {selected.deviceRole === "SENSING_NODE" && !selected.masterId && ["UNCLAIMED", "RETIRED"].includes(selected.commissioningState || "") ? (
+                  <>
+                    <Text style={s.warningText}>Permanent deletion — irreversible</Text>
+                    <Text style={s.small}>This removes all device-linked database records. It does not erase the physical node EEPROM.</Text>
+                    <TextInput style={s.input} value={purgeConfirmId} onChangeText={setPurgeConfirmId} placeholder={`Type ${selected.deviceId}`} placeholderTextColor="#718096" autoCapitalize="characters" />
+                    <TextInput style={s.input} value={purgeReason} onChangeText={setPurgeReason} placeholder="Deletion reason" placeholderTextColor="#718096" />
+                    <Btn label={busy ? "Deleting..." : "Permanently delete node"} onPress={purgeSelectedDevice} disabled={busy || purgeConfirmId.trim() !== selected.deviceId || purgeReason.trim().length < 8} secondary />
+                  </>
+                ) : <Text style={s.small}>Permanent deletion is available only for unassigned UNCLAIMED or RETIRED sensing nodes.</Text>}
+              </View>
+            ) : null}
+          </>
+        ) : null}
+
+        {tab === "profile" ? (
+          <>
+            <Text style={s.heading}>My account</Text>
+            <View style={s.card}>
+              <Text style={s.cardTitle}>{user.displayName || user.email}</Text>
+              <Text style={s.small}>{user.email}</Text>
+              <Text style={s.pill}>{user.role}</Text>
+              <Text style={s.heading}>Access and security</Text>
+              <Text style={s.small}>Your access is enforced by backend role and resource scope. Hiding a screen does not grant or revoke permissions.</Text>
+              <Text style={s.small}>API endpoint: {API_BASE}</Text>
+              <Text style={s.small}>Session: authenticated</Text>
+              <Text style={s.small}>Global administration: {user.scope?.global ? "Enabled" : "Not granted"}</Text>
+              <Text style={s.small}>Assigned sites: {user.scope?.siteIds?.join(", ") || "None listed"}</Text>
+              <Btn label="Refresh account and campus data" onPress={refresh} secondary />
+              <Btn label="Sign out" onPress={logout} />
+            </View>
+            <Text style={s.heading}>Application information</Text>
+            <View style={s.card}>
+              <Text style={s.small}>Campus Guardian mobile client</Text>
+              <Text style={s.small}>BLE commissioning, runtime monitoring and maintenance operations.</Text>
+              <Text style={s.small}>Sensor values are shown as raw channels unless the device contract defines units.</Text>
+            </View>
           </>
         ) : null}
 

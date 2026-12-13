@@ -1,92 +1,269 @@
-const navigation = [
-  "Overview",
-  "Campus & rooms",
-  "Water systems",
-  "Energy",
-  "Environment",
-  "Devices",
-  "Incidents",
-  "Maintenance",
-  "Analytics",
-  "History",
-  "Reports",
-  "Settings",
-];
+ "use client";
+
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import type { FormEvent } from "react";
+import { io, type Socket } from "socket.io-client";
+
+import { API, API_ORIGIN, apiRequest } from "../services/api";
+import { NAV, statuses, ticketStatuses } from "../lib/types";
+import type { User, Device, Location, Incident, Ticket, Frame, Page } from "../lib/types";
+import { age, fmt, locName } from "../lib/format";
+import { Metric, Badge, Empty, Panel, TrendBars } from "../components/common";
 
 export default function HomePage() {
-  return (
-    <main className="shell">
-      <aside className="sidebar">
-        <div className="brandMark">CG</div>
-        <div className="brand">Campus Guardian</div>
-        <div className="workspaceLabel">OPERATIONS</div>
-        <nav aria-label="Primary navigation">
-          {navigation.map((item, index) => (
-            <div className={`navItem ${index === 0 ? "active" : ""}`} key={item}>
-              <span className="navDot" />
-              {item}
+  const [token,setToken]=useState("");
+  const [user,setUser]=useState<User|null>(null);
+  const [email,setEmail]=useState("");
+  const [password,setPassword]=useState("");
+  const [page,setPage]=useState<Page>("Dashboard");
+  const [devices,setDevices]=useState<Device[]>([]);
+  const [locations,setLocations]=useState<Location[]>([]);
+  const [incidents,setIncidents]=useState<Incident[]>([]);
+  const [tickets,setTickets]=useState<Ticket[]>([]);
+  const [health,setHealth]=useState<any>(null);
+  const [selectedDevice,setSelectedDevice]=useState<Device|null>(null);
+  const [selectedLocationId,setSelectedLocationId]=useState("");
+  const [deviceFrames,setDeviceFrames]=useState<Frame[]>([]);
+  const [selectedIncident,setSelectedIncident]=useState<Incident|null>(null);
+  const [selectedTicket,setSelectedTicket]=useState<Ticket|null>(null);
+  const [incidentReason,setIncidentReason]=useState("");
+  const [ticketReason,setTicketReason]=useState("");
+  const [ticketNote,setTicketNote]=useState("");
+  const [assigneeId,setAssigneeId]=useState("");
+  const [filterSeverity,setFilterSeverity]=useState("ALL");
+  const [filterStatus,setFilterStatus]=useState("ALL");
+  const [filterTicketStatus,setFilterTicketStatus]=useState("ALL");
+  const [search,setSearch]=useState("");
+  const [range,setRange]=useState(24);
+  const [busy,setBusy]=useState(false);
+  const [loading,setLoading]=useState(false);
+  const [error,setError]=useState("");
+  const [notice,setNotice]=useState("");
+  const [connection,setConnection]=useState<"connecting"|"live"|"polling"|"offline">("connecting");
+  const socketRef=useRef<Socket|null>(null);
+  const subscriptionRef=useRef<{locations:string[];devices:string[]}>({locations:[],devices:[]});
+  const tokenRef=useRef("");
+
+  subscriptionRef.current={locations:locations.map(x=>x.locationId),devices:devices.map(x=>x.deviceId)};
+
+  const api = useCallback(async (path:string, options:RequestInit={}) => apiRequest(
+    path,
+    tokenRef.current,
+    options,
+    next => { tokenRef.current=next; setToken(next); },
+  ),[]);
+
+  const load = useCallback(async (quiet=false) => {
+    if(!tokenRef.current)return;
+    if(!quiet)setLoading(true);
+    try {
+      const [d,l,i,t,h]=await Promise.all([
+        api("/devices"),api("/devices/locations"),api("/incidents?limit=100"),api("/maintenance/tickets?limit=100"),api("/devices/health/summary")
+      ]);
+      setDevices(Array.isArray(d?.data)?d.data:[]);
+      setLocations(Array.isArray(l?.data)?l.data:[]);
+      setIncidents(Array.isArray(i?.data)?i.data:[]);
+      setTickets(Array.isArray(t?.data)?t.data:[]);
+      setHealth(h?.data||null);
+      const activeSocket=socketRef.current;
+      if(activeSocket?.connected){
+        activeSocket.emit("subscribe",{locationIds:(Array.isArray(l?.data)?l.data:[]).map((x:Location)=>x.locationId),deviceIds:(Array.isArray(d?.data)?d.data:[]).map((x:Device)=>x.deviceId)},(ack:any)=>{if(!ack?.ok)setConnection("polling");});
+        setConnection("live");
+      } else setConnection("polling");
+      setError("");
+    } catch(e){setConnection("offline");setError(e instanceof Error?e.message:"Unable to load campus data");}
+    finally{if(!quiet)setLoading(false);}
+  },[api]);
+
+  const restore = useCallback(async()=>{
+    try{
+      const refreshed=await fetch(`${API}/auth/refresh`,{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:"{}"});
+      if(!refreshed.ok)return;
+      const r=await refreshed.json();const next=r?.data?.accessToken;
+      if(!next)return;
+      tokenRef.current=next;setToken(next);setUser(r.data.user);
+      const me=await fetch(`${API}/auth/me`,{headers:{Authorization:`Bearer ${next}`},credentials:"include",cache:"no-store"});
+      if(me.ok){const u=await me.json();setUser(u.data);}
+    }catch{/* Login screen remains available when no refresh session exists. */}
+  },[]);
+  useEffect(()=>{void restore();},[restore]);
+  useEffect(()=>{if(token)void load();},[token,load]);
+  useEffect(()=>{
+    if(!token)return;
+    const timer=setInterval(()=>void load(true),20000);
+    return()=>clearInterval(timer);
+  },[token,load]);
+
+  useEffect(()=>{
+    if(!token||!user)return;
+    const socket=io(API_ORIGIN,{path:"/socket.io",transports:["websocket","polling"],auth:{accessToken:token}});
+    socketRef.current=socket;
+    socket.on("connect",()=>{setConnection("live");socket.emit("subscribe",{locationIds:subscriptionRef.current.locations,deviceIds:subscriptionRef.current.devices},(ack:any)=>{if(!ack?.ok)setConnection("polling");});});
+    socket.on("connect_error",()=>setConnection("polling"));
+    socket.on("disconnect",()=>setConnection("polling"));
+    const events=["telemetry.updated","device.online","device.offline","incident.created","incident.updated","ticket.updated","configuration.updated"];
+    events.forEach(event=>socket.on(event,()=>void load(true)));
+    return()=>{socket.disconnect();socketRef.current=null;};
+  },[token,user,load]);
+
+  const login=async(e:FormEvent)=>{
+    e.preventDefault();setBusy(true);setError("");
+    try{
+      const r=await fetch(`${API}/auth/login`,{method:"POST",credentials:"include",headers:{"Content-Type":"application/json"},body:JSON.stringify({email:email.trim(),password})});
+      const data=await r.json().catch(()=>null);
+      if(!r.ok)throw new Error(data?.error?.message||data?.message||"Sign in failed");
+      const next=data?.data?.accessToken;if(!next||!data?.data?.user)throw new Error("Login response is missing a session");
+      tokenRef.current=next;setToken(next);setUser(data.data.user);setPassword("");
+    }catch(e){setError(e instanceof Error?e.message:"Sign in failed");}
+    finally{setBusy(false);}
+  };
+  const logout=async()=>{try{await api("/auth/logout",{method:"POST"});}catch{}tokenRef.current="";setToken("");setUser(null);setDevices([]);setLocations([]);setIncidents([]);setTickets([]);socketRef.current?.disconnect();};
+
+  const openDevice=async(d:Device)=>{
+    setSelectedDevice(d);setPage("Devices");setDeviceFrames([]);
+    try{const r=await api(`/devices/${encodeURIComponent(d.deviceId)}/telemetry?limit=50`);setDeviceFrames(Array.isArray(r?.data)?r.data:[]);}
+    catch(e){setError(e instanceof Error?e.message:"Could not load telemetry history");}
+  };
+  const openIncident=async(i:Incident)=>{
+    try{const r=await api(`/incidents/${encodeURIComponent(i.incidentId)}`);setSelectedIncident(r?.data?.incident||i);setPage("Incidents");}
+    catch(e){setError(e instanceof Error?e.message:"Could not load incident detail");}
+  };
+  const openTicket=async(t:Ticket)=>{
+    try{const r=await api(`/maintenance/tickets/${encodeURIComponent(t.ticketId)}`);setSelectedTicket(r?.data||t);setPage("Maintenance");}
+    catch(e){setError(e instanceof Error?e.message:"Could not load ticket detail");}
+  };
+  const incidentAction=async(action:"acknowledge"|"assign"|"start"|"resolve"|"verify"|"close"|"reopen",passed?:boolean)=>{
+    if(!selectedIncident)return;
+    if(["resolve","close","reopen"].includes(action)&&incidentReason.trim().length<3){setError("Enter a reason before this transition.");return;}
+    setBusy(true);setError("");
+    try{
+      const body:any={};if(incidentReason.trim())body.reason=incidentReason.trim();if(action==="verify")body.passed=passed;if(action==="assign"){if(!/^[a-f\d]{24}$/i.test(assigneeId)){throw new Error("Enter a valid 24-character user ID; the API does not expose a staff directory.");}body.assignedTo=assigneeId;}
+      const r=await api(`/incidents/${encodeURIComponent(selectedIncident.incidentId)}/${action}`,{method:"POST",body:JSON.stringify(body)});
+      setSelectedIncident(r?.data||selectedIncident);setIncidentReason("");if(action==="assign")setAssigneeId("");await load(true);setNotice(`Incident ${action} completed.`);
+    }catch(e){setError(e instanceof Error?e.message:`Could not ${action} incident`);}
+    finally{setBusy(false);}
+  };
+  const ticketAction=async(action:"assign"|"start"|"block"|"resolve"|"verify"|"close"|"reopen",passed?:boolean)=>{
+    if(!selectedTicket)return;
+    if(["block","resolve","reopen"].includes(action)&&ticketReason.trim().length<3){setError("Enter a reason before this transition.");return;}
+    setBusy(true);setError("");
+    try{
+      const body:any={};if(ticketReason.trim())body.reason=ticketReason.trim();if(action==="verify")body.passed=passed;if(action==="assign"){if(!/^[a-f\d]{24}$/i.test(assigneeId)){throw new Error("Enter a valid 24-character user ID; the API does not expose a staff directory.");}body.assignedTo=assigneeId;}
+      const r=await api(`/maintenance/tickets/${encodeURIComponent(selectedTicket.ticketId)}/${action}`,{method:"POST",body:JSON.stringify(body)});
+      setSelectedTicket(r?.data||selectedTicket);setTicketReason("");if(action==="assign")setAssigneeId("");await load(true);setNotice(`Work order ${action} completed.`);
+    }catch(e){setError(e instanceof Error?e.message:`Could not ${action} work order`);}
+    finally{setBusy(false);}
+  };
+  const addWorkEntry=async()=>{
+    if(!selectedTicket||ticketNote.trim().length<2)return;
+    setBusy(true);setError("");
+    try{const r=await api(`/maintenance/tickets/${encodeURIComponent(selectedTicket.ticketId)}/entries`,{method:"POST",body:JSON.stringify({text:ticketNote.trim(),kind:"WORK"})});setSelectedTicket(r?.data||selectedTicket);setTicketNote("");await load(true);setNotice("Work entry recorded.");}
+    catch(e){setError(e instanceof Error?e.message:"Could not add work entry");}
+    finally{setBusy(false);}
+  };
+  const createWorkOrder=async(incident:Incident)=>{
+    const title=window.prompt("Work order title",`Investigate: ${incident.title}`);if(!title)return;
+    const description=window.prompt("Work order description",incident.description);if(!description)return;
+    setBusy(true);setError("");
+    try{const r=await api(`/incidents/${encodeURIComponent(incident.incidentId)}/work-orders`,{method:"POST",body:JSON.stringify({title,description,priority:incident.severity==="CRITICAL"?"CRITICAL":incident.severity==="HIGH"?"HIGH":"NORMAL"})});setSelectedTicket(r?.data||null);await load(true);setNotice("Maintenance work order created.");setPage("Maintenance");}
+    catch(e){setError(e instanceof Error?e.message:"Could not create work order");}
+    finally{setBusy(false);}
+  };
+
+  const filteredIncidents=useMemo(()=>incidents.filter(i=>(filterSeverity==="ALL"||i.severity===filterSeverity)&&(filterStatus==="ALL"||i.status===filterStatus)&&(`${i.title} ${i.incidentId} ${i.locationId} ${i.deviceId||""}`).toLowerCase().includes(search.toLowerCase())),[incidents,filterSeverity,filterStatus,search]);
+  const filteredTickets=useMemo(()=>tickets.filter(t=>(filterTicketStatus==="ALL"||t.status===filterTicketStatus)&&(`${t.title} ${t.ticketId} ${t.locationId}`).toLowerCase().includes(search.toLowerCase())),[tickets,filterTicketStatus,search]);
+  const counts=useMemo(()=>({total:devices.length,online:devices.filter(d=>d.status==="ONLINE").length,stale:devices.filter(d=>d.status==="STALE").length,offline:devices.filter(d=>d.status==="OFFLINE").length,critical:incidents.filter(i=>i.severity==="CRITICAL"&&!["RESOLVED","CLOSED"].includes(i.status)).length,warning:incidents.filter(i=>["WARNING","HIGH"].includes(i.severity)&&!["RESOLVED","CLOSED"].includes(i.status)).length,openTickets:tickets.filter(t=>!["RESOLVED","CLOSED"].includes(t.status)).length}),[devices,incidents,tickets]);
+  const activeIncidents=incidents.filter(i=>!["RESOLVED","CLOSED"].includes(i.status));
+  const incidentTrend=useMemo(()=>Array.from({length:7},(_,offset)=>{const day=new Date();day.setHours(0,0,0,0);day.setDate(day.getDate()-(6-offset));const next=new Date(day);next.setDate(next.getDate()+1);return {label:day.toLocaleDateString(undefined,{weekday:"short"}),value:incidents.filter(i=>{const d=new Date(i.createdAt);return d>=day&&d<next;}).length};}),[incidents]);
+  const lastUpdated=useMemo(()=>{const times=[...devices.map(d=>d.lastSeen),...incidents.map(i=>i.updatedAt||i.createdAt)].filter(Boolean).map(x=>new Date(x as string).getTime());return times.length?new Date(Math.max(...times)).toLocaleString():"No backend timestamp returned";},[devices,incidents]);
+
+  if(!user)return <main className="loginWrap"><form className="loginCard" onSubmit={login}><div className="brandMark">CG</div><span className="eyebrow">CAMPUS GUARDIAN</span><h1>Operations sign in</h1><p>Secure access to campus monitoring and operations.</p><label>Email<input type="email" value={email} onChange={e=>setEmail(e.target.value)} autoComplete="username" required/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password" required/></label>{error&&<div className="errorBox">{error}</div>}<button className="primary full" disabled={busy}>{busy?"Signing in…":"Sign in"}</button><small>Accounts are provisioned by Campus Guardian administrators.</small></form></main>;
+
+  const globalAdmin=user.role==="ADMIN"&&user.scope?.global===true;
+  const canOperate=["ADMIN","MANAGER","MAINTENANCE_WORKER"].includes(user.role);
+  const canManage=["ADMIN","MANAGER"].includes(user.role);
+  const pageTitle:Record<Page,string>={Dashboard:"Campus overview",Campus:"Campus map & locations",Rooms:"Room status",Water:"Water systems",Devices:"Device health",Incidents:"Incident management",Maintenance:"Maintenance operations",Analytics:"Operational analytics",History:"Event history",Reports:"Reports",Settings:"Settings & access"};
+  const selectedLocationDevices=(id:string)=>devices.filter(d=>d.locationId===id);
+  const locationStatus=(id:string)=>{const ds=selectedLocationDevices(id);const open=activeIncidents.filter(i=>i.locationId===id);return open.some(i=>i.severity==="CRITICAL")?"CRITICAL":open.length?"WARNING":ds.length>0&&ds.every(d=>d.status==="OFFLINE")?"OFFLINE":ds.some(d=>d.status==="STALE")?"STALE":ds.length>0&&ds.every(d=>d.status==="ONLINE")?"ONLINE":"UNKNOWN";};
+
+  return <main className="shell">
+    <aside className="sidebar"><div className="brandRow"><div className="brandMark">CG</div><div><b>Campus Guardian</b><small>INFRASTRUCTURE OPERATIONS</small></div></div>
+      {NAV.map(group=><div className="navGroup" key={group.group}><span className="navGroupTitle">{group.group}</span>{group.items.filter(item=>item!=="Settings"||globalAdmin).map(item=><button key={item} className={`navItem ${page===item?"active":""}`} onClick={()=>setPage(item)}><i/>{item}</button>)}</div>)}
+      <div className="sidebarFoot"><span className={`connectionDot ${connection}`}/>{connection==="live"?"SOCKET CONNECTED":connection==="polling"?"POLLING FALLBACK":connection==="offline"?"OFFLINE":"CONNECTING"}<small>Last data: {lastUpdated}</small></div>
+    </aside>
+    <section className="main">
+      <header className="topbar"><div><span className="breadcrumb">CAMPUS / {page.toUpperCase()}</span><h1>{pageTitle[page]}</h1></div><div className="topActions"><label className="searchBox">⌕ <input placeholder="Search incidents, devices…" value={search} onChange={e=>setSearch(e.target.value)}/></label><span className="userChip">{user.displayName||user.email}<small>{user.role}</small></span><button className="ghost" onClick={()=>void load()}>↻ Refresh</button><button className="ghost" onClick={logout}>Sign out</button></div></header>
+      <div className="pageIntro"><div><span className="eyebrow">SENSE · UNDERSTAND · PREDICT · ACT</span><h2>{page==="Dashboard"?"See what needs attention.":pageTitle[page]}</h2><p>Backend-authoritative operational state · No fabricated health scores or sensor units.</p></div><span className="dataStamp">{connection==="live"?"REALTIME CONNECTED":"REST REFRESH"} · {lastUpdated}</span></div>
+      {error&&<div className="errorBox">{error}<button onClick={()=>void load()}>Retry</button></div>}{notice&&<div className="noticeBox">{notice}<button onClick={()=>setNotice("")}>Dismiss</button></div>}
+      {loading?<div className="loadingBar">Loading campus data…</div>:null}
+
+      {page==="Dashboard"&&<><div className="metricGrid"><Metric label="REGISTERED DEVICES" value={counts.total} note={`${counts.online} online · ${counts.stale} stale · ${counts.offline} offline`}/><Metric label="CRITICAL INCIDENTS" value={counts.critical} note="Unresolved backend incidents"/><Metric label="WARNINGS / HIGH" value={counts.warning} note="Unresolved backend incidents"/><Metric label="OPEN WORK ORDERS" value={counts.openTickets} note="Not resolved or closed"/></div>
+        <div className="twoCol">
+          <Panel title="Campus locations" eyebrow="SITE STRUCTURE">
+            <div className="locationGrid">
+              {locations.filter(l => l.type === "ROOM" || l.type === "UTILITY_AREA").map(l => {
+                const ds = selectedLocationDevices(l.locationId);
+                const open = activeIncidents.filter(i => i.locationId === l.locationId);
+                const status = open.some(i => i.severity === "CRITICAL") ? "CRITICAL"
+                  : open.length ? "WARNING"
+                  : ds.length > 0 && ds.every(d => d.status === "OFFLINE") ? "OFFLINE"
+                  : ds.some(d => d.status === "STALE") ? "STALE"
+                  : ds.length > 0 && ds.every(d => d.status === "ONLINE") ? "ONLINE" : "UNKNOWN";
+                return <button className="locationTile" key={l.locationId} onClick={() => {setSelectedLocationId(l.locationId);setPage("Rooms");}}>
+                  <b>{l.name}</b><small>{l.locationId}</small><Badge value={status}/>
+                  <small>{ds.length} devices · {open.length} open issues</small>
+                </button>;
+              })}
+              {locations.length === 0 && <Empty title="No campus locations" detail="The backend has not returned active locations for this account."/>}
             </div>
-          ))}
-        </nav>
-        <div className="sidebarFoot">FOUNDATION BUILD · V1</div>
-      </aside>
+          </Panel>
+          <Panel title="Active incidents" eyebrow="REQUIRES ATTENTION" action={<button className="textButton" onClick={() => setPage("Incidents")}>View all →</button>}>
+            {activeIncidents.slice(0,7).map(i => <button className="listRow" key={i.incidentId} onClick={() => void openIncident(i)}>
+              <span><b>{i.title}</b><small>{locName(i.locationId,locations)} · {fmt(i.createdAt)}</small></span>
+              <Badge value={i.severity}/><Badge value={i.status}/>
+            </button>)}
+            {activeIncidents.length === 0 && <Empty title="No active incidents" detail="No unresolved incident records were returned."/>}
+          </Panel>
+        </div>
+        <div className="twoCol"><Panel title="Device health" eyebrow="CONNECTIVITY"><div className="healthRows">{["ONLINE","STALE","OFFLINE","UNHEALTHY","DISABLED","UNKNOWN"].map(s=><div key={s}><span>{s}</span><b>{health?.counts?.find((x:any)=>x.status===s)?.count??0}</b></div>)}</div></Panel><Panel title="Maintenance workload" eyebrow="WORK ORDERS">{ticketStatuses.map(s=>{const n=tickets.filter(t=>t.status===s).length;return n?<div className="barRow" key={s}><span>{s.replaceAll("_"," ")}</span><div><i style={{width:`${Math.max(3,n/Math.max(1,tickets.length)*100)}%`}}/></div><b>{n}</b></div>:null})}{tickets.length===0&&<Empty title="No work orders" detail="Maintenance workload will appear when backend work orders exist."/>}</Panel></div>
+      </>}
 
-      <section className="main">
-        <header className="topbar">
-          <div>
-            <div className="breadcrumb">CAMPUS / OVERVIEW</div>
-            <h1>Campus overview</h1>
-          </div>
-          <div className="operator">
-            <span className="onlineDot" /> Backend integration pending
-          </div>
-        </header>
+      {page==="Campus"&&<Panel title="Campus map" eyebrow="LOCATION HIERARCHY"><p className="muted">The backend supplies a location hierarchy, not floorplan coordinates. This is a schematic location map, not a surveyed building drawing.</p><div className="campusTree">{locations.filter(x=>x.type==="SITE").map(site=><div className="treeSite" key={site.locationId}><h3>{site.name}</h3><small>{site.locationId}</small><div className="treeChildren">{locations.filter(x=>x.parentLocationId===site.locationId).map(building=><div className="treeBuilding" key={building.locationId}><b>{building.name}</b><small>{building.locationId}</small><div className="treeChildren">{locations.filter(x=>x.parentLocationId===building.locationId).map(floor=><div className="treeFloor" key={floor.locationId}><b>{floor.name}</b><div className="roomGrid">{locations.filter(x=>x.parentLocationId===floor.locationId).map(room=><button className="locationTile" key={room.locationId} onClick={()=>{setSelectedLocationId(room.locationId);setPage("Rooms");}}><b>{room.name}</b><small>{room.locationId}</small><Badge value={locationStatus(room.locationId)}/></button>)}</div></div>)}</div></div>)}</div></div>)}{locations.length===0&&<Empty title="Campus structure unavailable" detail="Create or assign locations through the administration workflow."/>}</div></Panel>}
 
-        <section className="intro">
-          <div>
-            <div className="eyebrow">SENSE · UNDERSTAND · PREDICT · ACT</div>
-            <h2>See what needs attention.</h2>
-            <p>Campus-wide monitoring, investigation and operational action in one place.</p>
-          </div>
-          <div className="introTag">WEB OPERATIONS CONSOLE</div>
-        </section>
+      {page==="Rooms"&&<>
+        <Panel title="Rooms & utility areas" eyebrow="LOCATION STATUS"><div className="tableWrap"><table><thead><tr><th>Location</th><th>Type</th><th>Devices</th><th>Connectivity</th><th>Open incidents</th><th>Status</th></tr></thead><tbody>{locations.filter(l=>l.type==="ROOM"||l.type==="UTILITY_AREA").map(l=>{const ds=selectedLocationDevices(l.locationId);const open=activeIncidents.filter(i=>i.locationId===l.locationId);const st=open.some(i=>i.severity==="CRITICAL")?"CRITICAL":open.length?"WARNING":ds.length>0&&ds.every(d=>d.status==="OFFLINE")?"OFFLINE":ds.some(d=>d.status==="STALE")?"STALE":ds.length>0&&ds.every(d=>d.status==="ONLINE")?"ONLINE":"UNKNOWN";return <tr key={l.locationId}><td><button className="textButton" onClick={()=>setSelectedLocationId(l.locationId)}>{l.name}</button><small>{l.locationId}</small></td><td>{l.type}</td><td>{ds.length}</td><td>{ds.filter(d=>d.status==="ONLINE").length} online / {ds.length} total</td><td>{open.length}</td><td><Badge value={st}/></td></tr>})}</tbody></table></div>{locations.length===0&&<Empty title="No rooms returned" detail="No active locations are available in your account scope."/>}</Panel>
+        {selectedLocationId&&<Panel title={locName(selectedLocationId,locations)} eyebrow="ROOM / AREA INVESTIGATION" action={<button className="textButton" onClick={()=>setSelectedLocationId("")}>Close</button>}>
+          <p className="muted">Location ID: {selectedLocationId}. Status is derived only from backend incident and device state; no frontend health score is calculated.</p>
+          <h4>Devices in this location</h4>
+          {selectedLocationDevices(selectedLocationId).map(d=><div className="listRow" key={d.deviceId}><span><b>{d.deviceId}</b><small>{d.hardwareFamily||"Unknown hardware"} · {d.nodeType||"Profile unknown"} · Last seen {age(d.lastSeen)}</small></span><Badge value={d.status}/><button className="textButton" onClick={()=>void openDevice(d)}>Inspect</button></div>)}
+          {selectedLocationDevices(selectedLocationId).length===0&&<p className="muted">No registered devices are assigned to this location.</p>}
+          <h4>Active incidents</h4>
+          {activeIncidents.filter(i=>i.locationId===selectedLocationId).map(i=><div className="listRow" key={i.incidentId}><span><b>{i.title}</b><small>{i.incidentId} · {fmt(i.createdAt)}</small></span><Badge value={i.severity}/><button className="textButton" onClick={()=>void openIncident(i)}>Investigate</button></div>)}
+          {activeIncidents.filter(i=>i.locationId===selectedLocationId).length===0&&<p className="muted">No unresolved incidents are linked to this location.</p>}
+          <h4>Maintenance history</h4>
+          {tickets.filter(t=>t.locationId===selectedLocationId).map(t=><div className="listRow" key={t.ticketId}><span><b>{t.title}</b><small>{t.ticketId} · {fmt(t.createdAt)}</small></span><Badge value={t.status}/><button className="textButton" onClick={()=>void openTicket(t)}>Open</button></div>)}
+          {tickets.filter(t=>t.locationId===selectedLocationId).length===0&&<p className="muted">No maintenance work orders are linked to this location.</p>}
+        </Panel>}
+      </>}
 
-        <section className="statusGrid" aria-label="System integration status">
-          <article className="statusCard">
-            <span className="cardLabel">API CONNECTION</span>
-            <strong>Not connected</strong>
-            <small>Live status will be read from the backend.</small>
-          </article>
-          <article className="statusCard">
-            <span className="cardLabel">DEVICE REGISTRY</span>
-            <strong>Awaiting API</strong>
-            <small>No device counts are fabricated.</small>
-          </article>
-          <article className="statusCard">
-            <span className="cardLabel">ACTIVE INCIDENTS</span>
-            <strong>Unavailable</strong>
-            <small>Incidents will load from backend records.</small>
-          </article>
-        </section>
+      {page==="Water"&&(()=>{const waterNodes=devices.filter(d=>d.deviceRole==="SENSING_NODE"&&d.nodeType==="WATER"&&d.commissioningState==="ACTIVE");const waterTelemetry=waterNodes.filter(d=>d.latestTelemetry);return <><div className="metricGrid"><Metric label="CLAIMED WATER NODES" value={waterNodes.length} note="Only ACTIVE WATER sensing nodes are counted"/><Metric label="WATER NODES REPORTING" value={waterTelemetry.length} note="Claimed water nodes with stored telemetry"/><Metric label="WATER INCIDENTS" value={incidents.filter(i=>i.category==="WATER").length} note="Backend-classified water incidents"/></div><Panel title="Water monitoring" eyebrow="CLAIMED WATER INFRASTRUCTURE"><p className="muted">Only claimed (ACTIVE) WATER-profile sensing nodes appear here. ROOM nodes, unclaimed devices and unrelated telemetry are excluded.</p>{waterNodes.length===0?<Empty title="No water nodes claimed" detail="There are currently no ACTIVE WATER-profile sensing nodes in this account's scope. Claim and activate a WATER node before water telemetry appears here."/>:<div className="tableWrap"><table><thead><tr><th>Device</th><th>Location</th><th>Node profile</th><th>Channel 1</th><th>Channel 2</th><th>Channel 3</th><th>Last seen</th></tr></thead><tbody>{waterNodes.map(d=><tr key={d.deviceId}><td><button className="textButton" onClick={()=>void openDevice(d)}>{d.deviceId}</button></td><td>{locName(d.locationId,locations)}</td><td>{d.nodeType}</td>{[0,1,2].map(i=><td key={i}>{d.latestTelemetry?.values?.[i]??d.latestTelemetry?.[`channel${i+1}`]??"—"}</td>)}<td>{age(d.lastSeen)}</td></tr>)}</tbody></table></div>}</Panel></>})()}
 
-        <section className="panel">
-          <div className="panelHead">
-            <div>
-              <div className="cardLabel">OPERATIONS WORKSPACE</div>
-              <h3>Campus state</h3>
-            </div>
-            <span className="pendingPill">Integration pending</span>
-          </div>
-          <div className="emptyState">
-            <div className="emptyIcon">⌁</div>
-            <h4>No live campus data loaded</h4>
-            <p>
-              This foundation screen intentionally contains no sample rooms, fake health scores or simulated alerts.
-              The next milestone connects authenticated API endpoints and backend-confirmed state.
-            </p>
-          </div>
-        </section>
-      </section>
-    </main>
-  );
+      {page==="Devices"&&<><Panel title="Device registry" eyebrow="INFRASTRUCTURE HEALTH"><div className="tableWrap"><table><thead><tr><th>Device</th><th>Location</th><th>Hardware</th><th>Role / Profile</th><th>Commissioning</th><th>Connectivity</th><th>Last seen</th><th/></tr></thead><tbody>{devices.map(d=><tr key={d.deviceId}><td><b>{d.deviceId}</b><small>{d.firmwareVersion||"Firmware unknown"}</small></td><td>{locName(d.locationId,locations)}</td><td>{d.hardwareFamily||"—"}</td><td>{d.deviceRole||"—"} / {d.nodeType||"—"}</td><td><Badge value={d.commissioningState}/></td><td><Badge value={d.status}/></td><td>{age(d.lastSeen)}</td><td><button className="textButton" onClick={()=>void openDevice(d)}>Inspect →</button></td></tr>)}</tbody></table></div>{devices.length===0&&<Empty title="No devices in scope" detail="The backend returned no devices for this account."/>}</Panel>
+        {selectedDevice&&<Panel title={selectedDevice.deviceId} eyebrow="DEVICE DETAIL" action={<button className="textButton" onClick={()=>setSelectedDevice(null)}>Close</button>}><div className="metricGrid"><Metric label="CONNECTIVITY" value={selectedDevice.status||"UNKNOWN"} note={`Last seen ${age(selectedDevice.lastSeen)}`}/><Metric label="HARDWARE" value={selectedDevice.hardwareFamily||"Unknown"} note={selectedDevice.hardwareModel||"Model not supplied"}/><Metric label="FIRMWARE" value={selectedDevice.firmwareVersion||"Unknown"} note={`Master ${selectedDevice.masterId||"unassigned"}`}/><Metric label="PROFILE" value={selectedDevice.nodeType||"Unknown"} note={`Commissioning ${selectedDevice.commissioningState||"UNKNOWN"}`}/></div><h4>Sensor capabilities reported by registry</h4>{selectedDevice.sensors?.length?<pre className="jsonEvidence">{JSON.stringify(selectedDevice.sensors,null,2)}</pre>:<p className="muted">No sensor capability inventory is registered for this device.</p>}<p className="muted">Latest health reason: {(selectedDevice as any).lastHealthReason||"Not supplied"}</p><h4>Latest raw telemetry</h4><div className="rawChannels">{[0,1,2].map(i=><div key={i}><small>CHANNEL {i+1}</small><b>{selectedDevice.latestTelemetry?.values?.[i]??selectedDevice.latestTelemetry?.[`channel${i+1}`]??"—"}</b></div>)}</div><h4>Recent authenticated telemetry frames</h4><div className="tableWrap"><table><thead><tr><th>Received</th><th>Sequence</th><th>Channel 1</th><th>Channel 2</th><th>Channel 3</th></tr></thead><tbody>{deviceFrames.map((f,i)=><tr key={`${f.sequence}-${i}`}><td>{fmt(f.serverReceivedAt)}</td><td>{f.sequence}</td>{[0,1,2].map(j=><td key={j}>{f.values?.[j]??"—"}</td>)}</tr>)}</tbody></table></div>{deviceFrames.length===0&&<p className="muted">No telemetry history is available for this device.</p>}</Panel>}</>}
+
+      {page==="Incidents"&&<><Panel title="Incident register" eyebrow="ACTIONABLE EVENTS"><div className="filterRow"><select value={filterSeverity} onChange={e=>setFilterSeverity(e.target.value)}><option value="ALL">All severity</option>{["CRITICAL","HIGH","WARNING","INFO"].map(x=><option key={x}>{x}</option>)}</select><select value={filterStatus} onChange={e=>setFilterStatus(e.target.value)}><option value="ALL">All status</option>{statuses.map(x=><option key={x}>{x}</option>)}</select><input value={search} onChange={e=>setSearch(e.target.value)} placeholder="Search incident, location, device"/></div><div className="tableWrap"><table><thead><tr><th>Severity</th><th>Incident</th><th>Location</th><th>Detected</th><th>Status</th><th>Assigned user</th><th>Source</th><th/></tr></thead><tbody>{filteredIncidents.map(i=><tr key={i.incidentId}><td><Badge value={i.severity}/></td><td><b>{i.title}</b><small>{i.incidentId}</small></td><td>{locName(i.locationId,locations)}</td><td>{fmt(i.createdAt)}</td><td><Badge value={i.status}/></td><td>{i.assignedTo||"Unassigned"}</td><td>{i.source}{i.isSimulated?" · SIMULATED":""}</td><td><button className="textButton" onClick={()=>void openIncident(i)}>Investigate →</button></td></tr>)}</tbody></table></div>{filteredIncidents.length===0&&<Empty title="No matching incidents" detail="No incidents match the current filters."/>}</Panel>
+        {selectedIncident&&<Panel title={selectedIncident.title} eyebrow={`INCIDENT ${selectedIncident.incidentId}`} action={<button className="textButton" onClick={()=>setSelectedIncident(null)}>Close</button>}><div className="incidentHero"><Badge value={selectedIncident.severity}/><Badge value={selectedIncident.status}/><span>{locName(selectedIncident.locationId,locations)}</span><span>{fmt(selectedIncident.createdAt)}</span></div><p>{selectedIncident.description}</p>{selectedIncident.isSimulated&&<p className="simulated">SIMULATED INCIDENT</p>}<h4>Evidence</h4>{selectedIncident.evidence?.length?<pre className="jsonEvidence">{JSON.stringify(selectedIncident.evidence,null,2)}</pre>:<p className="muted">No evidence payload was stored for this incident.</p>}<h4>Timeline</h4><div className="timeline">{(selectedIncident.timeline||[]).map((e,i)=><div key={i}><i/><section><b>{e.action} · {e.fromState||"—"} → {e.toState||"—"}</b><small>{fmt(e.occurredAt)} {e.reason?`· ${e.reason}`:""}</small></section></div>)}</div>{canOperate&&<><label className="fieldLabel">Reason for transition<input value={incidentReason} onChange={e=>setIncidentReason(e.target.value)} placeholder="Required for resolve / close / reopen"/></label>{canManage&&<><label className="fieldLabel">Assign to staff user ID<input value={assigneeId} onChange={e=>setAssigneeId(e.target.value)} placeholder="24-character MongoDB user ID"/></label><button className="ghost" disabled={busy||!/^[a-f\d]{24}$/i.test(assigneeId)} onClick={()=>void incidentAction("assign")}>Assign incident</button></>}<div className="actionRow">{selectedIncident.status==="OPEN"&&<button className="primary" disabled={busy} onClick={()=>void incidentAction("acknowledge")}>Acknowledge</button>}{["ACKNOWLEDGED","ASSIGNED","REOPENED"].includes(selectedIncident.status)&&<button className="primary" disabled={busy} onClick={()=>void incidentAction("start")}>In progress</button>}{["IN_PROGRESS","ASSIGNED","ACKNOWLEDGED"].includes(selectedIncident.status)&&<button className="primary" disabled={busy||incidentReason.trim().length<3} onClick={()=>void incidentAction("resolve")}>Resolve</button>}{canManage&&selectedIncident.status==="RESOLVED"&&<button className="primary" disabled={busy} onClick={()=>void incidentAction("verify",true)}>Verify passed</button>}{canManage&&selectedIncident.status==="RESOLVED"&&<button className="ghost" disabled={busy} onClick={()=>void incidentAction("verify",false)}>Verify failed</button>}{canManage&&selectedIncident.status==="RESOLVED"&&<button className="ghost" disabled={busy||incidentReason.trim().length<3} onClick={()=>void incidentAction("close")}>Close</button>}{canManage&&["CLOSED","RESOLVED"].includes(selectedIncident.status)&&<button className="ghost" disabled={busy||incidentReason.trim().length<3} onClick={()=>void incidentAction("reopen")}>Reopen</button>}{canManage&&<button className="ghost" onClick={()=>void createWorkOrder(selectedIncident)}>Create work order</button>}</div></>}</Panel>}</>}
+
+      {page==="Maintenance"&&<><Panel title="Maintenance workload" eyebrow="OPERATIONAL FOLLOW-THROUGH"><div className="metricGrid"><Metric label="OPEN" value={tickets.filter(t=>t.status==="OPEN").length}/><Metric label="ASSIGNED" value={tickets.filter(t=>t.status==="ASSIGNED").length}/><Metric label="IN PROGRESS" value={tickets.filter(t=>t.status==="IN_PROGRESS").length}/><Metric label="OVERDUE" value={tickets.filter(t=>t.dueAt&&new Date(t.dueAt)<new Date()&&!["RESOLVED","CLOSED"].includes(t.status)).length}/></div><div className="filterRow"><select value={filterTicketStatus} onChange={e=>setFilterTicketStatus(e.target.value)}><option value="ALL">All work-order statuses</option>{ticketStatuses.map(x=><option key={x}>{x}</option>)}</select></div><div className="tableWrap"><table><thead><tr><th>Priority</th><th>Work order</th><th>Location</th><th>Status</th><th>Due</th><th/></tr></thead><tbody>{filteredTickets.map(t=><tr key={t.ticketId}><td><Badge value={t.priority}/></td><td><b>{t.title}</b><small>{t.ticketId} · {t.incidentId}</small></td><td>{locName(t.locationId,locations)}</td><td><Badge value={t.status}/></td><td>{fmt(t.dueAt)}</td><td><button className="textButton" onClick={()=>void openTicket(t)}>Open →</button></td></tr>)}</tbody></table></div>{filteredTickets.length===0&&<Empty title="No work orders" detail="No maintenance tickets match the current view."/>}</Panel>
+        {selectedTicket&&<Panel title={selectedTicket.title} eyebrow={`WORK ORDER ${selectedTicket.ticketId}`} action={<button className="textButton" onClick={()=>setSelectedTicket(null)}>Close</button>}><div className="incidentHero"><Badge value={selectedTicket.priority}/><Badge value={selectedTicket.status}/><span>{locName(selectedTicket.locationId,locations)}</span><span>Due {fmt(selectedTicket.dueAt)}</span></div><p>{selectedTicket.description}</p><label className="fieldLabel">Work performed / note<textarea value={ticketNote} onChange={e=>setTicketNote(e.target.value)} placeholder="Record work, evidence or observations"/></label><button className="primary" disabled={busy||ticketNote.trim().length<2||!canOperate} onClick={()=>void addWorkEntry()}>Add work entry</button>{canManage&&<><label className="fieldLabel">Assign to staff user ID<input value={assigneeId} onChange={e=>setAssigneeId(e.target.value)} placeholder="24-character MongoDB user ID"/></label><button className="ghost" disabled={busy||!/^[a-f\d]{24}$/i.test(assigneeId)} onClick={()=>void ticketAction("assign")}>Assign work order</button></>}<label className="fieldLabel">Transition reason<input value={ticketReason} onChange={e=>setTicketReason(e.target.value)} placeholder="Required for block, resolve or reopen"/></label><div className="actionRow">{["OPEN","ASSIGNED","REOPENED"].includes(selectedTicket.status)&&canOperate&&<button className="primary" onClick={()=>void ticketAction("start")}>Start</button>}{["ASSIGNED","IN_PROGRESS"].includes(selectedTicket.status)&&canOperate&&<button className="ghost" disabled={ticketReason.trim().length<3} onClick={()=>void ticketAction("block")}>Block</button>}{["IN_PROGRESS","BLOCKED","REOPENED"].includes(selectedTicket.status)&&canOperate&&<button className="primary" disabled={ticketReason.trim().length<3} onClick={()=>void ticketAction("resolve")}>Resolve</button>}{canManage&&["RESOLVED","VERIFICATION_FAILED"].includes(selectedTicket.status)&&<><button className="primary" onClick={()=>void ticketAction("verify",true)}>Verify passed</button><button className="ghost" onClick={()=>void ticketAction("verify",false)}>Verify failed</button></>}{canManage&&selectedTicket.status==="RESOLVED"&&<button className="ghost" onClick={()=>void ticketAction("close")}>Close</button>}{canManage&&["CLOSED","RESOLVED"].includes(selectedTicket.status)&&<button className="ghost" disabled={ticketReason.trim().length<3} onClick={()=>void ticketAction("reopen")}>Reopen</button>}</div><h4>Work history</h4><div className="timeline">{(selectedTicket.workEntries||[]).map((e,i)=><div key={i}><i/><section><b>{e.kind} · {e.text}</b><small>{fmt(e.occurredAt)}</small></section></div>)}{(selectedTicket.transitions||[]).map((e,i)=><div key={`t${i}`}><i/><section><b>{e.action} · {e.fromState||"—"} → {e.toState||"—"}</b><small>{fmt(e.occurredAt)} {e.reason||""}</small></section></div>)}</div></Panel>}</>}
+
+      {page==="Analytics"&&<><div className="metricGrid"><Metric label="INCIDENTS IN DATASET" value={incidents.length} note="Maximum 100 returned by current API endpoint"/><Metric label="WORK ORDERS" value={tickets.length} note="Maximum 100 returned by current API endpoint"/><Metric label="DEVICES" value={devices.length} note="Scope-filtered registry"/></div><Panel title="Incident creation trend" eyebrow="LAST 7 CALENDAR DAYS"><TrendBars items={incidentTrend}/><p className="muted">Counts are grouped from actual incident creation timestamps returned by the current API. This is a bounded descriptive view, not a prediction.</p></Panel><Panel title="Incident categories" eyebrow="OBSERVED RECORDS">{["WATER","ELECTRICAL","ENVIRONMENT","DEVICE","GENERAL"].map(c=><div className="barRow" key={c}><span>{c}</span><div><i style={{width:`${Math.max(0,incidents.filter(i=>i.category===c).length/Math.max(1,incidents.length)*100)}%`}}/></div><b>{incidents.filter(i=>i.category===c).length}</b></div>)}</Panel><Panel title="Device availability snapshot" eyebrow="CURRENT BACKEND STATUS">{["ONLINE","STALE","OFFLINE","UNHEALTHY","UNKNOWN"].map(s=><div className="barRow" key={s}><span>{s}</span><div><i style={{width:`${devices.filter(d=>d.status===s).length/Math.max(1,devices.length)*100}%`}}/></div><b>{devices.filter(d=>d.status===s).length}</b></div>)}</Panel><p className="muted">These are descriptive counts from the currently loaded backend records, not predictive analytics. Long-range trends require a dedicated aggregated analytics API.</p></>}
+
+      {page==="History"&&<Panel title="Operational history" eyebrow="PERSISTED EVENTS"><div className="filterRow"><select value={range} onChange={e=>setRange(Number(e.target.value))}><option value={24}>Last 24 hours</option><option value={168}>Last 7 days</option><option value={720}>Last 30 days</option></select></div><div className="timeline">{[...incidents.map(i=>({kind:"INCIDENT",id:i.incidentId,title:i.title,status:i.status,at:i.updatedAt||i.createdAt,locationId:i.locationId,open:()=>void openIncident(i)})),...tickets.map(t=>({kind:"MAINTENANCE",id:t.ticketId,title:t.title,status:t.status,at:t.updatedAt||t.createdAt,locationId:t.locationId,open:()=>void openTicket(t)})),...devices.filter(d=>d.lastSeen).map(d=>({kind:"DEVICE",id:d.deviceId,title:"Device last seen",status:d.status||"UNKNOWN",at:d.lastSeen as string,locationId:d.locationId||"",open:()=>void openDevice(d)}))].filter(e=>Date.now()-new Date(e.at).getTime()<=range*3600000).sort((a,b)=>new Date(b.at).getTime()-new Date(a.at).getTime()).slice(0,100).map((e,i)=><div key={`${e.kind}-${e.id}-${i}`}><i/><section><b>{e.kind} · {e.title}</b><small>{e.id} · {locName(e.locationId,locations)} · {fmt(e.at)}</small><button className="textButton" onClick={e.open}>Open record →</button></section></div>)}</div></Panel>}
+
+      {page==="Reports"&&<Panel title="Operational report export" eyebrow="CURRENT API DATA"><p className="muted">Export the currently loaded, scope-filtered incident, device and maintenance records. This is a data extract, not a scheduled or audited report engine.</p><div className="actionRow"><button className="primary" onClick={()=>{const rows=[...incidents.map(i=>({recordType:"INCIDENT",id:i.incidentId,title:i.title,status:i.status,severity:i.severity,locationId:i.locationId,createdAt:i.createdAt})),...tickets.map(t=>({recordType:"MAINTENANCE",id:t.ticketId,title:t.title,status:t.status,severity:t.priority,locationId:t.locationId,createdAt:t.createdAt}))];const keys=["recordType","id","title","status","severity","locationId","createdAt"];const csv=[keys.join(","),...rows.map(r=>keys.map(k=>JSON.stringify((r as any)[k]??"")).join(","))].join("\n");const url=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));const a=document.createElement("a");a.href=url;a.download="campus-guardian-operational-export.csv";a.click();URL.revokeObjectURL(url);}}>Export incidents + work orders CSV</button></div><small>Data is limited to what the current API endpoints return (up to 100 incidents and 100 work orders).</small></Panel>}
+
+      {page==="Settings"&&<><Panel title="Account & permissions" eyebrow="AUTHENTICATED SESSION"><div className="settingsGrid"><div><small>DISPLAY NAME</small><b>{user.displayName||"—"}</b></div><div><small>EMAIL</small><b>{user.email}</b></div><div><small>ROLE</small><b>{user.role}</b></div><div><small>GLOBAL ADMIN</small><b>{user.scope?.global?"Yes":"No"}</b></div><div><small>SITE SCOPE</small><b>{user.scope?.siteIds?.join(", ")||"None listed"}</b></div><div><small>LOCATION SCOPE</small><b>{user.scope?.locationIds?.join(", ")||"None listed"}</b></div></div><p className="muted">Authorization is enforced by the backend. Navigation visibility is not a security boundary. Profile editing and password changes are not exposed by the supplied API, so this page does not simulate those actions.</p></Panel><Panel title="Connection & data integrity" eyebrow="SYSTEM STATUS"><p>API: {API}</p><p>Realtime: {connection}</p><p>Last data timestamp: {lastUpdated}</p><p>Current data source: authenticated backend endpoints</p><p>Sensor semantics: raw channels remain unmapped unless defined by a device contract.</p></Panel></>}
+    </section>
+  </main>;
 }

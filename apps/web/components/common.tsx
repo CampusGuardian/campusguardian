@@ -1,0 +1,6 @@
+import type { ReactNode } from "react";
+export function Metric({label,value,note}:{label:string;value:string|number;note?:string}) { return <article className="metric"><span>{label}</span><strong>{value}</strong><small>{note||"Backend-reported value"}</small></article>; }
+export function Badge({value}:{value?:string}) { return <span className={`badge ${String(value||"UNKNOWN").toLowerCase()}`}>{value||"UNKNOWN"}</span>; }
+export function Empty({title,detail}:{title:string;detail:string}) { return <div className="empty"><div className="emptyMark">⌁</div><h3>{title}</h3><p>{detail}</p></div>; }
+export function Panel({title,eyebrow,children,action}:{title:string;eyebrow?:string;children:ReactNode;action?:ReactNode}) { return <section className="panel"><div className="panelHead"><div>{eyebrow&&<span className="eyebrow">{eyebrow}</span>}<h3>{title}</h3></div>{action}</div>{children}</section>; }
+export function TrendBars({items}:{items:{label:string;value:number}[]}) { const max=Math.max(1,...items.map(x=>x.value)); return <div className="trendBars">{items.map(x=><div key={x.label}><div className="trendBarTrack"><i style={{height:`${Math.max(3,x.value/max*100)}%`}}/></div><b>{x.value}</b><small>{x.label}</small></div>)}</div>; }
