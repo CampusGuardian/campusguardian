@@ -4,12 +4,12 @@ export type Location = { locationId: string; name: string; type: string; parentL
 export type Incident = { incidentId: string; title: string; description: string; category: string; severity: string; status: string; locationId: string; deviceId?: string | null; createdAt: string; updatedAt?: string; source?: string; evidence?: any[]; timeline?: any[]; assignedTo?: string | null; workOrderIds?: string[]; isSimulated?: boolean; resolutionSummary?: string | null };
 export type Ticket = { ticketId: string; incidentId: string; title: string; description: string; priority: string; status: string; locationId: string; deviceId?: string | null; assignedTo?: string | null; dueAt?: string | null; createdAt: string; updatedAt?: string; workEntries?: any[]; transitions?: any[] };
 export type Frame = { deviceId: string; sequence: number; values?: number[]; serverReceivedAt?: string; packetType?: string };
-export type Page = "Dashboard"|"Campus"|"Rooms"|"Water"|"Devices"|"Incidents"|"Maintenance"|"Analytics"|"History"|"Reports"|"Settings";
+export type Page = "Dashboard"|"Campus"|"Rooms"|"Water"|"Devices"|"Incidents"|"Maintenance"|"Analytics"|"History"|"Reports"|"Settings"|"Accounts";
 export const NAV: { group: string; items: Page[] }[] = [
   { group: "MONITOR", items: ["Dashboard","Campus","Rooms","Water"] },
   { group: "OPERATIONS", items: ["Devices","Incidents","Maintenance"] },
   { group: "INSIGHTS", items: ["Analytics","History","Reports"] },
-  { group: "ADMIN", items: ["Settings"] },
+  { group: "ADMIN", items: ["Accounts","Settings"] },
 ];
 export const statuses = ["OPEN","ACKNOWLEDGED","ASSIGNED","IN_PROGRESS","RESOLVED","CLOSED","REOPENED"];
 export const ticketStatuses = ["OPEN","ASSIGNED","IN_PROGRESS","BLOCKED","RESOLVED","VERIFICATION_FAILED","CLOSED","REOPENED"];

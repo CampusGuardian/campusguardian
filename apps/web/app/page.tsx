@@ -15,11 +15,17 @@ export default function HomePage() {
   const [user,setUser]=useState<User|null>(null);
   const [email,setEmail]=useState("");
   const [password,setPassword]=useState("");
+  const [acceptToken,setAcceptToken]=useState("");
+  const [acceptPassword,setAcceptPassword]=useState("");
+  const [acceptPasswordConfirm,setAcceptPasswordConfirm]=useState("");
   const [page,setPage]=useState<Page>("Dashboard");
   const [devices,setDevices]=useState<Device[]>([]);
   const [locations,setLocations]=useState<Location[]>([]);
   const [incidents,setIncidents]=useState<Incident[]>([]);
   const [tickets,setTickets]=useState<Ticket[]>([]);
+  const [notifications,setNotifications]=useState<any[]>([]);
+  const [unreadNotifications,setUnreadNotifications]=useState(0);
+  const [notificationsOpen,setNotificationsOpen]=useState(false);
   const [health,setHealth]=useState<any>(null);
   const [selectedDevice,setSelectedDevice]=useState<Device|null>(null);
   const [selectedLocationId,setSelectedLocationId]=useState("");
@@ -41,6 +47,13 @@ export default function HomePage() {
   const [notice,setNotice]=useState("");
   const [connection,setConnection]=useState<"connecting"|"live"|"polling"|"offline">("connecting");
   const [sessions,setSessions]=useState<any[]>([]);
+  const [accountEmail,setAccountEmail]=useState("");
+  const [accountName,setAccountName]=useState("");
+  const [accountRole,setAccountRole]=useState("RESIDENT");
+  const [accountLocation,setAccountLocation]=useState("");
+  const [invitations,setInvitations]=useState<any[]>([]);
+  const [accounts,setAccounts]=useState<any[]>([]);
+  const [inviteToken,setInviteToken]=useState("");
   const socketRef=useRef<Socket|null>(null);
   const subscriptionRef=useRef<{locations:string[];devices:string[]}>({locations:[],devices:[]});
   const tokenRef=useRef("");
@@ -54,6 +67,12 @@ export default function HomePage() {
     next => { tokenRef.current=next; setToken(next); },
   ),[]);
 
+  const loadNotifications = useCallback(async () => {
+    if(!tokenRef.current)return;
+    try{const r=await api("/notifications?limit=40");setNotifications(Array.isArray(r?.data)?r.data:[]);setUnreadNotifications(Number(r?.unreadCount)||0);}
+    catch(e){setError(e instanceof Error?e.message:"Could not load notifications");}
+  },[api]);
+
   const load = useCallback(async (quiet=false) => {
     if(!tokenRef.current)return;
     if(!quiet)setLoading(true);
@@ -66,6 +85,7 @@ export default function HomePage() {
       setIncidents(Array.isArray(i?.data)?i.data:[]);
       setTickets(Array.isArray(t?.data)?t.data:[]);
       setHealth(h?.data||null);
+      void loadNotifications();
       const activeSocket=socketRef.current;
       if(activeSocket?.connected){
         activeSocket.emit("subscribe",{locationIds:(Array.isArray(l?.data)?l.data:[]).map((x:Location)=>x.locationId),deviceIds:(Array.isArray(d?.data)?d.data:[]).map((x:Device)=>x.deviceId)},(ack:any)=>{if(!ack?.ok)setConnection("polling");});
@@ -74,7 +94,7 @@ export default function HomePage() {
       setError("");
     } catch(e){setConnection("offline");setError(e instanceof Error?e.message:"Unable to load campus data");}
     finally{if(!quiet)setLoading(false);}
-  },[api]);
+  },[api,loadNotifications]);
 
   const restore = useCallback(async()=>{
     try{
@@ -104,9 +124,11 @@ export default function HomePage() {
     socket.on("disconnect",()=>setConnection("polling"));
     const events=["telemetry.updated","device.online","device.offline","incident.created","incident.updated","ticket.updated","configuration.updated"];
     events.forEach(event=>socket.on(event,()=>void load(true)));
+    socket.on("notification.created",()=>void loadNotifications());
     return()=>{socket.disconnect();socketRef.current=null;};
-  },[token,user,load]);
+  },[token,user,load,loadNotifications]);
 
+  const acceptInvitation=async()=>{if(acceptPassword!==acceptPasswordConfirm){setError("Passwords do not match.");return;}setBusy(true);setError("");try{await fetch(`${API}/accounts/invitations/accept`,{method:"POST",headers:{"Content-Type":"application/json"},body:JSON.stringify({token:acceptToken.trim(),password:acceptPassword})}).then(async r=>{const b=await r.json().catch(()=>null);if(!r.ok)throw new Error(b?.error?.message||"Invitation could not be accepted");return b;});setNotice("Invitation accepted. Your account is pending manual administrator verification; you cannot sign in yet.");setAcceptToken("");setAcceptPassword("");setAcceptPasswordConfirm("");}catch(e){setError(e instanceof Error?e.message:"Invitation could not be accepted");}finally{setBusy(false);}};
   const login=async(e:FormEvent)=>{
     e.preventDefault();setBusy(true);setError("");
     try{
@@ -118,11 +140,27 @@ export default function HomePage() {
     }catch(e){setError(e instanceof Error?e.message:"Sign in failed");}
     finally{setBusy(false);}
   };
-  const logout=async()=>{try{await api("/auth/logout",{method:"POST"});}catch{}tokenRef.current="";setToken("");setUser(null);setDevices([]);setLocations([]);setIncidents([]);setTickets([]);socketRef.current?.disconnect();};
+  const logout=async()=>{try{await api("/auth/logout",{method:"POST"});}catch{}tokenRef.current="";setToken("");setUser(null);setDevices([]);setLocations([]);setIncidents([]);setTickets([]);setNotifications([]);setUnreadNotifications(0);socketRef.current?.disconnect();};
 
+  const loadAccounts=async()=>{try{const [a,i]=await Promise.all([api("/accounts/users"),api("/accounts/invitations")]);setAccounts(Array.isArray(a?.data)?a.data:[]);setInvitations(Array.isArray(i?.data)?i.data:[]);}catch(e){setError(e instanceof Error?e.message:"Could not load account administration");}};
+  const createInvitation=async()=>{if(!accountEmail.trim()||!accountName.trim()||!accountLocation){setError("Email, display name and assigned room/location are required.");return;}setBusy(true);setError("");try{const r=await api("/accounts/invitations",{method:"POST",body:JSON.stringify({email:accountEmail.trim(),displayName:accountName.trim(),role:accountRole,scope:{global:false,siteIds:[],buildingIds:[],floorIds:[],locationIds:[accountLocation]}})});setInviteToken(r?.data?.token||"");setAccountEmail("");setAccountName("");await loadAccounts();setNotice("Invitation created. Copy the one-time token and deliver it through your approved institutional channel.");}catch(e){setError(e instanceof Error?e.message:"Could not create invitation");}finally{setBusy(false);}};
+  const verifyInvitation=async(id:string,decision:"APPROVE"|"REJECT")=>{setBusy(true);try{await api(`/accounts/invitations/${encodeURIComponent(id)}/verify`,{method:"POST",body:JSON.stringify({decision,reason:decision==="REJECT"?"Rejected by administrator":undefined})});await loadAccounts();setNotice(`Invitation ${decision.toLowerCase()}d.`);}catch(e){setError(e instanceof Error?e.message:"Could not process invitation");}finally{setBusy(false);}};
+  const setAccountEnabled=async(id:string,enabled:boolean)=>{try{await api(`/accounts/users/${encodeURIComponent(id)}/${enabled?"enable":"disable"}`,{method:"POST"});await loadAccounts();}catch(e){setError(e instanceof Error?e.message:"Could not update account");}};
   const loadSessions=async()=>{try{const r=await api("/auth/sessions");setSessions(Array.isArray(r?.data)?r.data:[]);}catch(e){setError(e instanceof Error?e.message:"Could not load sessions");}};
-  const revokeOtherSessions=async()=>{setBusy(true);try{await api("/auth/logout-all",{method:"POST"});tokenRef.current="";setToken("");setUser(null);setDevices([]);setLocations([]);setIncidents([]);setTickets([]);socketRef.current?.disconnect();}catch(e){setError(e instanceof Error?e.message:"Could not revoke sessions");}finally{setBusy(false);}};
+  const revokeOtherSessions=async()=>{setBusy(true);try{await api("/auth/logout-all",{method:"POST"});tokenRef.current="";setToken("");setUser(null);setDevices([]);setLocations([]);setIncidents([]);setTickets([]);setNotifications([]);setUnreadNotifications(0);socketRef.current?.disconnect();}catch(e){setError(e instanceof Error?e.message:"Could not revoke sessions");}finally{setBusy(false);}};
   const revokeSessionById=async(id:string)=>{try{await api(`/auth/sessions/${encodeURIComponent(id)}`,{method:"DELETE"});await loadSessions();}catch(e){setError(e instanceof Error?e.message:"Could not revoke session");}};
+  const markNotificationRead=async(n:any)=>{
+    try{await api(`/notifications/${encodeURIComponent(n._id)}/read`,{method:"POST"});await loadNotifications();}
+    catch(e){setError(e instanceof Error?e.message:"Could not mark notification read");}
+  };
+  const openNotification=async(n:any)=>{
+    if(!n.readAt)await markNotificationRead(n);
+    setNotificationsOpen(false);
+    if(n.resourceType==="INCIDENT"){const found=incidents.find(i=>i.incidentId===n.resourceId);await openIncident(found||({incidentId:n.resourceId} as Incident));}
+    else {const found=tickets.find(t=>t.ticketId===n.resourceId);await openTicket(found||({ticketId:n.resourceId} as Ticket));}
+  };
+  const markAllNotificationsRead=async()=>{try{await api("/notifications/read-all",{method:"POST"});await loadNotifications();}catch(e){setError(e instanceof Error?e.message:"Could not mark notifications read");}};
+
   const openDevice=async(d:Device)=>{
     setSelectedDevice(d);setPage("Devices");setDeviceFrames([]);
     try{const r=await api(`/devices/${encodeURIComponent(d.deviceId)}/telemetry?limit=50`);setDeviceFrames(Array.isArray(r?.data)?r.data:[]);}
@@ -181,22 +219,23 @@ export default function HomePage() {
   const incidentTrend=useMemo(()=>Array.from({length:7},(_,offset)=>{const day=new Date();day.setHours(0,0,0,0);day.setDate(day.getDate()-(6-offset));const next=new Date(day);next.setDate(next.getDate()+1);return {label:day.toLocaleDateString(undefined,{weekday:"short"}),value:incidents.filter(i=>{const d=new Date(i.createdAt);return d>=day&&d<next;}).length};}),[incidents]);
   const lastUpdated=useMemo(()=>{const times=[...devices.map(d=>d.lastSeen),...incidents.map(i=>i.updatedAt||i.createdAt)].filter(Boolean).map(x=>new Date(x as string).getTime());return times.length?new Date(Math.max(...times)).toLocaleString():"No backend timestamp returned";},[devices,incidents]);
 
-  if(!user)return <main className="loginWrap"><form className="loginCard" onSubmit={login}><div className="brandMark">CG</div><span className="eyebrow">CAMPUS GUARDIAN</span><h1>Operations sign in</h1><p>Secure access to campus monitoring and operations.</p><label>Email<input type="email" value={email} onChange={e=>setEmail(e.target.value)} autoComplete="username" required/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password" required/></label>{error&&<div className="errorBox">{error}</div>}<button className="primary full" disabled={busy}>{busy?"Signing in…":"Sign in"}</button><small>Accounts are provisioned by Campus Guardian administrators.</small></form></main>;
+  if(!user)return <main className="loginWrap"><div className="loginCard"><form onSubmit={login}><div className="brandMark">CG</div><span className="eyebrow">CAMPUS GUARDIAN</span><h1>Operations sign in</h1><p>Secure access to campus monitoring and operations.</p><label>Email<input type="email" value={email} onChange={e=>setEmail(e.target.value)} autoComplete="username" required/></label><label>Password<input type="password" value={password} onChange={e=>setPassword(e.target.value)} autoComplete="current-password" required/></label><button className="primary full" disabled={busy}>{busy?"Signing in…":"Sign in"}</button></form><hr/><h2>Accept an invitation</h2><p>Use the one-time invitation token provided by your institution.</p><label>Invitation token<input value={acceptToken} onChange={e=>setAcceptToken(e.target.value)} autoComplete="off"/></label><label>Create password<input type="password" value={acceptPassword} onChange={e=>setAcceptPassword(e.target.value)} autoComplete="new-password"/></label><label>Confirm password<input type="password" value={acceptPasswordConfirm} onChange={e=>setAcceptPasswordConfirm(e.target.value)} autoComplete="new-password"/></label><button className="ghost full" disabled={busy||!acceptToken||!acceptPassword} onClick={()=>void acceptInvitation()}>Accept invitation</button>{error&&<div className="errorBox">{error}</div>}{notice&&<div className="noticeBox">{notice}</div>}<small>Registration is invitation-only. All accounts require manual verification before activation.</small></div></main>;
 
   const globalAdmin=user.role==="ADMIN"&&user.scope?.global===true;
   const canOperate=["ADMIN","MANAGER","MAINTENANCE_WORKER"].includes(user.role);
   const canManage=["ADMIN","MANAGER"].includes(user.role);
-  const pageTitle:Record<Page,string>={Dashboard:"Campus overview",Campus:"Campus map & locations",Rooms:"Room status",Water:"Water systems",Devices:"Device health",Incidents:"Incident management",Maintenance:"Maintenance operations",Analytics:"Operational analytics",History:"Event history",Reports:"Reports",Settings:"Settings & access"};
+  const pageTitle:Record<Page,string>={Dashboard:"Campus overview",Campus:"Campus map & locations",Rooms:"Room status",Water:"Water systems",Devices:"Device health",Incidents:"Incident management",Maintenance:"Maintenance operations",Analytics:"Operational analytics",History:"Event history",Reports:"Reports",Settings:"Settings & access",Accounts:"Users & access"};
   const selectedLocationDevices=(id:string)=>devices.filter(d=>d.locationId===id);
   const locationStatus=(id:string)=>{const ds=selectedLocationDevices(id);const open=activeIncidents.filter(i=>i.locationId===id);return open.some(i=>i.severity==="CRITICAL")?"CRITICAL":open.length?"WARNING":ds.length>0&&ds.every(d=>d.status==="OFFLINE")?"OFFLINE":ds.some(d=>d.status==="STALE")?"STALE":ds.length>0&&ds.every(d=>d.status==="ONLINE")?"ONLINE":"UNKNOWN";};
 
   return <main className="shell">
     <aside className="sidebar"><div className="brandRow"><div className="brandMark">CG</div><div><b>Campus Guardian</b><small>INFRASTRUCTURE OPERATIONS</small></div></div>
-      {NAV.map(group=><div className="navGroup" key={group.group}><span className="navGroupTitle">{group.group}</span>{group.items.filter(item=>item!=="Settings"||globalAdmin).map(item=><button key={item} className={`navItem ${page===item?"active":""}`} onClick={()=>setPage(item)}><i/>{item}</button>)}</div>)}
+      {NAV.map(group=><div className="navGroup" key={group.group}><span className="navGroupTitle">{group.group}</span>{group.items.filter(item=>(item!=="Settings"||globalAdmin)&&(item!=="Accounts"||canManage)).map(item=><button key={item} className={`navItem ${page===item?"active":""}`} onClick={()=>setPage(item)}><i/>{item}</button>)}</div>)}
       <div className="sidebarFoot"><span className={`connectionDot ${connection}`}/>{connection==="live"?"SOCKET CONNECTED":connection==="polling"?"POLLING FALLBACK":connection==="offline"?"OFFLINE":"CONNECTING"}<small>Last data: {lastUpdated}</small></div>
     </aside>
     <section className="main">
-      <header className="topbar"><div><span className="breadcrumb">CAMPUS / {page.toUpperCase()}</span><h1>{pageTitle[page]}</h1></div><div className="topActions"><label className="searchBox">⌕ <input placeholder="Search incidents, devices…" value={search} onChange={e=>setSearch(e.target.value)}/></label><span className="userChip">{user.displayName||user.email}<small>{user.role}</small></span><button className="ghost" onClick={()=>void load()}>↻ Refresh</button><button className="ghost" onClick={logout}>Sign out</button></div></header>
+      <header className="topbar"><div><span className="breadcrumb">CAMPUS / {page.toUpperCase()}</span><h1>{pageTitle[page]}</h1></div><div className="topActions"><label className="searchBox">⌕ <input placeholder="Search incidents, devices…" value={search} onChange={e=>setSearch(e.target.value)}/></label><button className="ghost notificationBell" onClick={()=>{setNotificationsOpen(v=>!v);if(!notificationsOpen)void loadNotifications();}}>♢ Notifications {unreadNotifications>0&&<b>{unreadNotifications>99?"99+":unreadNotifications}</b>}</button><span className="userChip">{user.displayName||user.email}<small>{user.role}</small></span><button className="ghost" onClick={()=>void load()}>↻ Refresh</button><button className="ghost" onClick={logout}>Sign out</button></div></header>
+      {notificationsOpen&&<section className="notificationPanel"><div className="notificationPanelHead"><b>Notifications</b><div><small>{unreadNotifications} unread</small><button className="textButton" onClick={()=>void markAllNotificationsRead()} disabled={unreadNotifications===0}>Mark all read</button><button className="textButton" onClick={()=>setNotificationsOpen(false)}>Close</button></div></div>{notifications.length===0?<p className="muted">No notifications yet.</p>:notifications.map(n=><button key={n._id} className={`notificationItem ${n.readAt?"read":"unread"}`} onClick={()=>void openNotification(n)}><span><b>{n.title}</b><small>{n.body}</small><small>{fmt(n.createdAt)} · {n.resourceId}</small></span>{!n.readAt&&<i/>}</button>)}</section>}
       <div className="pageIntro"><div><span className="eyebrow">SENSE · UNDERSTAND · PREDICT · ACT</span><h2>{page==="Dashboard"?"See what needs attention.":pageTitle[page]}</h2><p>Backend-authoritative operational state · No fabricated health scores or sensor units.</p></div><span className="dataStamp">{connection==="live"?"REALTIME CONNECTED":"REST REFRESH"} · {lastUpdated}</span></div>
       {error&&<div className="errorBox">{error}<button onClick={()=>void load()}>Retry</button></div>}{notice&&<div className="noticeBox">{notice}<button onClick={()=>setNotice("")}>Dismiss</button></div>}
       {loading?<div className="loadingBar">Loading campus data…</div>:null}
@@ -267,6 +306,7 @@ export default function HomePage() {
 
       {page==="Reports"&&<Panel title="Operational report export" eyebrow="CURRENT API DATA"><p className="muted">Export the currently loaded, scope-filtered incident, device and maintenance records. This is a data extract, not a scheduled or audited report engine.</p><div className="actionRow"><button className="primary" onClick={()=>{const rows=[...incidents.map(i=>({recordType:"INCIDENT",id:i.incidentId,title:i.title,status:i.status,severity:i.severity,locationId:i.locationId,createdAt:i.createdAt})),...tickets.map(t=>({recordType:"MAINTENANCE",id:t.ticketId,title:t.title,status:t.status,severity:t.priority,locationId:t.locationId,createdAt:t.createdAt}))];const keys=["recordType","id","title","status","severity","locationId","createdAt"];const csv=[keys.join(","),...rows.map(r=>keys.map(k=>JSON.stringify((r as any)[k]??"")).join(","))].join("\n");const url=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));const a=document.createElement("a");a.href=url;a.download="campus-guardian-operational-export.csv";a.click();URL.revokeObjectURL(url);}}>Export incidents + work orders CSV</button></div><small>Data is limited to what the current API endpoints return (up to 100 incidents and 100 work orders).</small></Panel>}
 
+      {page==="Accounts"&&canManage&&<><div className="twoCol"><Panel title="Create invitation" eyebrow="ADMIN-CONTROLLED REGISTRATION"><label>Email<input type="email" value={accountEmail} onChange={e=>setAccountEmail(e.target.value)} placeholder="resident@example.edu"/></label><label>Display name<input value={accountName} onChange={e=>setAccountName(e.target.value)} placeholder="Resident name"/></label><label>Role<select value={accountRole} onChange={e=>setAccountRole(e.target.value)}><option value="RESIDENT">Resident</option><option value="MAINTENANCE_WORKER">Maintenance worker</option>{globalAdmin&&<><option value="MANAGER">Manager / Warden</option><option value="ADMIN">Administrator</option></>}</select></label><label>Assigned room / location<select value={accountLocation} onChange={e=>setAccountLocation(e.target.value)}><option value="">Select location</option>{locations.filter(l=>l.type==="ROOM"||accountRole!=="RESIDENT").map(l=><option key={l.locationId} value={l.locationId}>{l.name} · {l.locationId}</option>)}</select></label><button className="primary" disabled={busy} onClick={()=>void createInvitation()}>Create invitation</button>{inviteToken&&<div className="noticeBox"><b>One-time invitation token</b><p className="mono">{inviteToken}</p><button className="ghost" onClick={()=>void navigator.clipboard?.writeText(inviteToken)}>Copy token</button><small>Share securely. This token is shown only once.</small></div>}</Panel><Panel title="Pending manual verification" eyebrow="ACCOUNT APPROVAL"><button className="ghost" onClick={()=>void loadAccounts()}>Refresh</button>{invitations.filter(i=>i.status==="PENDING_VERIFICATION").map(i=><div className="listRow" key={i._id}><div><b>{i.displayName}</b><small>{i.email} · {i.role}</small><small>{i.scope?.locationIds?.join(", ")}</small></div><button className="primary" onClick={()=>void verifyInvitation(i._id,"APPROVE")} disabled={busy}>Approve</button><button className="ghost" onClick={()=>void verifyInvitation(i._id,"REJECT")} disabled={busy}>Reject</button></div>)}{!invitations.some(i=>i.status==="PENDING_VERIFICATION")&&<Empty title="No pending verifications" text="Accepted invitations will appear here for manual identity verification."/>}</Panel></div><Panel title="User directory" eyebrow="ACCOUNT STATUS"><button className="ghost" onClick={()=>void loadAccounts()}>Refresh users</button>{accounts.map(a=><div className="listRow" key={a._id}><div><b>{a.displayName}</b><small>{a.email} · {a.role} · {a.status}</small><small>{a.scope?.locationIds?.join(", ")||"No location scope"}</small></div>{a.status==="ACTIVE"?<button className="ghost" onClick={()=>void setAccountEnabled(a._id,false)}>Disable</button>:<button className="primary" onClick={()=>void setAccountEnabled(a._id,true)}>Enable</button>}</div>)}</Panel></>}
       {page==="Settings"&&<><Panel title="Account & permissions" eyebrow="AUTHENTICATED SESSION"><div className="settingsGrid"><div><small>DISPLAY NAME</small><b>{user.displayName||"—"}</b></div><div><small>EMAIL</small><b>{user.email}</b></div><div><small>ROLE</small><b>{user.role}</b></div><div><small>GLOBAL ADMIN</small><b>{user.scope?.global?"Yes":"No"}</b></div><div><small>SITE SCOPE</small><b>{user.scope?.siteIds?.join(", ")||"None listed"}</b></div><div><small>LOCATION SCOPE</small><b>{user.scope?.locationIds?.join(", ")||"None listed"}</b></div></div><p className="muted">Authorization is enforced by the backend. Navigation visibility is not a security boundary. Profile editing and password changes are not exposed by the supplied API, so this page does not simulate those actions.</p></Panel><Panel title="Active sessions" eyebrow="SECURITY"><button className="ghost" onClick={()=>void loadSessions()}>Load sessions</button><button className="ghost" onClick={()=>void revokeOtherSessions()} disabled={busy}>Sign out all sessions</button>{sessions.map(session=><div className="settingsGrid" key={session.sessionId}><div><small>SESSION</small><b>{session.current?"Current session":"Other session"}</b></div><div><small>CREATED</small><b>{fmt(session.createdAt)}</b></div><div><small>EXPIRES</small><b>{fmt(session.expiresAt)}</b></div>{!session.current&&<button className="ghost" onClick={()=>void revokeSessionById(session.sessionId)}>Revoke</button>}</div>)}</Panel><Panel title="Connection & data integrity" eyebrow="SYSTEM STATUS"><p>API: {API}</p><p>Realtime: {connection}</p><p>Last data timestamp: {lastUpdated}</p><p>Current data source: authenticated backend endpoints</p><p>Sensor semantics: raw channels remain unmapped unless defined by a device contract.</p></Panel></>}
     </section>
   </main>;
