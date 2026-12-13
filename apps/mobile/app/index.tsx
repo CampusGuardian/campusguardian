@@ -27,6 +27,20 @@ const BLE_ID = "7b6d0002-8a2f-4c91-a6d3-5e4f2a1b0001";
 const BLE_STATE = "7b6d0003-8a2f-4c91-a6d3-5e4f2a1b0001";
 const BLE_PROVISION = "7b6d0004-8a2f-4c91-a6d3-5e4f2a1b0001";
 
+// Provisioning bundles exceed a safe single BLE GATT write on many Android phones.
+// Send ordered, acknowledged fragments; the Master reassembles before decoding.
+async function writeProvisioningBundleInChunks(device: BlePeripheral, bundle: unknown) {
+  const encoded = btoa(JSON.stringify(bundle));
+  const chunkSize = 160;
+  const count = Math.ceil(encoded.length / chunkSize);
+  if (count < 1 || count > 32) throw new Error("Provisioning bundle exceeds BLE transfer limit");
+  for (let index = 0; index < count; index++) {
+    const fragment = encoded.slice(index * chunkSize, (index + 1) * chunkSize);
+    const frame = `CGP1|${index}|${count}|${fragment}`;
+    await device.writeCharacteristicWithResponseForService(BLE_SERVICE, BLE_PROVISION, btoa(frame));
+  }
+}
+
 const bleManager = new BleManager();
 
 const API_BASE = (
@@ -778,6 +792,9 @@ export default function HomeScreen() {
     setMessage("Issuing a replacement device key...");
     try {
       const hardwareFamily = selected?.hardwareFamily || "ESP32";
+      if (!["ESP8266", "ESP32", "ESP32_C3"].includes(hardwareFamily)) {
+        throw new Error(`Unsupported sensing-node hardware family: ${hardwareFamily}`);
+      }
       const hardwareModel = hardwareFamily === "ESP32_C3"
         ? "ESP32-C3 SuperMini"
         : hardwareFamily === "ESP8266"
@@ -804,11 +821,7 @@ export default function HomeScreen() {
         : await bleDevice.connect({ timeout: 10000 });
       await connected.discoverAllServicesAndCharacteristics();
       setMessage("Sending replacement key through the Master to the node...");
-      await connected.writeCharacteristicWithResponseForService(
-        BLE_SERVICE,
-        BLE_PROVISION,
-        btoa(JSON.stringify(data.provisioningBundle))
-      );
+      await writeProvisioningBundleInChunks(connected, data.provisioningBundle);
 
       let acknowledged = false;
       let lastState = "";
@@ -857,6 +870,44 @@ export default function HomeScreen() {
     } finally {
       setBusy(false);
     }
+  };
+
+  const retireSelectedDevice = async () => {
+    if (!selected) {
+      setError("Select a device before retiring it.");
+      return;
+    }
+    if (selected.commissioningState === "RETIRED") {
+      setError("This device is already retired.");
+      return;
+    }
+    Alert.alert(
+      "Retire device?",
+      "This disables normal runtime acceptance but preserves the permanent device identity, credential audit trail and telemetry history. It does not physically erase the key.",
+      [
+        { text: "Cancel", style: "cancel" },
+        {
+          text: "Retire device",
+          style: "destructive",
+          onPress: async () => {
+            setBusy(true); setError(""); setMessage("");
+            try {
+              await request(`/registry/devices/${selected.deviceId}/retire`, token, {
+                method: "POST",
+                body: JSON.stringify({ reason: "Administrator retired device through Campus Guardian mobile app" })
+              });
+              await load(token);
+              setMessage(`Device ${selected.deviceId} retired. Its history and identity were preserved.`);
+              const refreshed = await request("/registry/devices", token);
+              const item = (refreshed?.data || []).find((d: Device) => d.deviceId === selected.deviceId);
+              if (item) setSelected(item);
+            } catch (e) {
+              setError(e instanceof Error ? e.message : "Could not retire device");
+            } finally { setBusy(false); }
+          }
+        }
+      ]
+    );
   };
 
   const resetNodeEnrollment = async () => {
@@ -1604,6 +1655,10 @@ export default function HomeScreen() {
               onChangeText={setMasterId}
               placeholder="Master ID"
             />
+
+            {selected && selected.commissioningState !== "RETIRED" ? (
+              <Btn label="Retire device (preserve history)" onPress={retireSelectedDevice} disabled={busy} secondary />
+            ) : null}
 
             <Btn
               label="Reset enrollment (preserve device key)"
