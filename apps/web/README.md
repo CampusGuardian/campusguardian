@@ -62,3 +62,13 @@ The API must allow the web origin in `CORS_ORIGINS` with credentials enabled. Fo
 
 - TypeScript/TSX syntax transpilation: passed for all project source files.
 - Full `tsc --noEmit`, Next.js production build, browser testing, authenticated API integration, Socket.IO integration and physical deployment: not run. The telemetry event patch is supplied but has not been merged or runtime-tested against your backend. Dependency installation could not complete in this environment, so these are still required.
+
+
+## Integration fixes (latest package)
+- Resident data loading skips the maintenance list endpoint, which the API intentionally forbids for residents.
+- Reports page now includes issue submission via `POST /api/v1/reports` and a scope-appropriate reported-issues list.
+- Telemetry rendering accepts named values from the current top-level MQTT snapshot or legacy `readings` object. Raw runtime-frame channels are never guessed into sensor units.
+- See `IMPLEMENTATION_COVERAGE.md` for implemented versus still-missing workflows.
+
+## Build
+Run `npm install`, configure `NEXT_PUBLIC_API_URL` (see `.env.example`), then `npm run typecheck` and `npm run build`. The supplied source package has not been verified with a completed production build in this environment.

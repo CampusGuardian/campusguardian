@@ -12,14 +12,14 @@
 | Maintenance | Workload, details, notes, transitions, verification, assignment and due-date view |
 | Analytics | Descriptive aggregates and seven-day incident creation chart from actual returned records |
 | History | 24h / 7d / 30d filter over currently returned incident, ticket and device events |
-| Reports | Bounded CSV export of currently returned scope-filtered incidents and work orders |
+| Reports | Report-an-issue form posts to `POST /reports`; resident My Reports uses the resident-scoped `/incidents` response; manager/admin CSV export remains bounded to currently returned records |
 | Real time | Authenticated Socket.IO subscriptions to scoped location/device rooms; runtime telemetry publisher patch supplied; REST polling fallback |
 | Freshness / offline | Backend device ONLINE / STALE / OFFLINE / UNKNOWN state, last-seen age and API connection state |
 | Simulator | Simulated incident records visibly marked when `isSimulated` is true |
-| Authentication / authorization | HTTP-only refresh cookie, in-memory access token, backend JWT scope enforcement, role-gated UI actions |
+| Authentication / authorization | HTTP-only refresh cookie, in-memory access token, backend JWT scope enforcement, role-gated UI actions; resident dashboard does not call the forbidden maintenance-ticket list endpoint |
 | Responsive / accessibility | Responsive navigation and semantic tables/status labels; formal accessibility audit still required |
 
-## Not implemented because the supplied backend contract does not expose it
+## Still not implemented / not exposed by the supplied backend contract
 
 - Authoritative campus/room health score or risk score.
 - Floorplan coordinates or geographic map geometry.

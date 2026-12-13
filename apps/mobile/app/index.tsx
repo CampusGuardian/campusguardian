@@ -53,7 +53,8 @@ const ACCESS_KEY = "cg_access_token";
 const REFRESH_KEY = "cg_refresh_token";
 
 type User = {
-  id: string;
+  id?: string;
+  _id?: string;
   email: string;
   displayName?: string;
   role: string;
@@ -86,6 +87,7 @@ type TelemetrySnapshot = {
     channel2?: number | null;
     channel3?: number | null;
     values?: number[];
+    readings?: Record<string, unknown>;
     packetType?: string;
     sequence?: number;
     bootCounter?: number;
@@ -100,8 +102,21 @@ type TelemetrySnapshot = {
 type Incident = {
   incidentId: string; title: string; description?: string; category?: string;
   severity?: string; status?: string; locationId?: string; deviceId?: string;
+  source?: string; reporterUserId?: string;
   createdAt?: string; isSimulated?: boolean; timeline?: any[]; evidence?: any[];
   resolutionSummary?: string | null;
+};
+
+type NotificationItem = {
+  _id: string;
+  type: string;
+  title: string;
+  body: string;
+  resourceType: "INCIDENT" | "WORK_ORDER";
+  resourceId: string;
+  locationId: string;
+  readAt?: string | null;
+  createdAt?: string;
 };
 
 type MaintenanceTicket = {
@@ -205,6 +220,9 @@ export default function HomeScreen() {
   const [telemetryByDevice, setTelemetryByDevice] = useState<Record<string, TelemetrySnapshot>>({});
   const [historyByDevice, setHistoryByDevice] = useState<Record<string, any[]>>({});
   const [incidents, setIncidents] = useState<Incident[]>([]);
+  const [notifications, setNotifications] = useState<NotificationItem[]>([]);
+  const [unreadNotificationCount, setUnreadNotificationCount] = useState(0);
+  const [notificationError, setNotificationError] = useState("");
   const [tickets, setTickets] = useState<MaintenanceTicket[]>([]);
   const [selectedIncident, setSelectedIncident] = useState<Incident | null>(null);
   const [incidentReason, setIncidentReason] = useState("");
@@ -265,7 +283,7 @@ export default function HomeScreen() {
   const [bleState, setBleState] = useState("Not connected");
 
   const [tab, setTab] = useState<
-    "overview" | "spaces" | "monitor" | "alerts" | "report" | "maintenance" | "devices" | "locations" | "enroll" | "ble" | "profile"
+    "overview" | "spaces" | "monitor" | "alerts" | "notifications" | "report" | "myReports" | "maintenance" | "devices" | "locations" | "enroll" | "ble" | "profile"
   >("overview");
 
   const [busy, setBusy] = useState(false);
@@ -276,9 +294,13 @@ export default function HomeScreen() {
   const loadOperational = useCallback(async (t: string, knownDevices?: Device[]) => {
     const currentDevices = knownDevices || devicesRef.current;
     const activeDevices = currentDevices.filter(d => d.commissioningState === "ACTIVE");
-    const [incidentResult, ticketResult, telemetryResults] = await Promise.all([
-      request("/incidents?limit=50", t).catch(() => ({ data: [] })),
-      request("/maintenance/tickets?limit=50", t).catch(() => ({ data: [] })),
+    const [incidentResult, ticketResult, notificationResult, telemetryResults] = await Promise.all([
+      request("/incidents?limit=100", t).catch(() => ({ data: [] })),
+      request("/maintenance/tickets?limit=100", t).catch(() => ({ data: [] })),
+      request("/notifications?limit=50", t).catch((error) => ({
+        data: [], unreadCount: null,
+        error: error instanceof Error ? error.message : "Notification service unavailable"
+      })),
       Promise.all(activeDevices.map(async d => {
         const [latest, history] = await Promise.all([
           request(`/devices/${encodeURIComponent(d.deviceId)}/telemetry/latest`, t).catch(() => null),
@@ -289,6 +311,13 @@ export default function HomeScreen() {
     ]);
     setIncidents(Array.isArray(incidentResult?.data) ? incidentResult.data : []);
     setTickets(Array.isArray(ticketResult?.data) ? ticketResult.data : []);
+    if (!notificationResult?.error) {
+      setNotifications(Array.isArray(notificationResult?.data) ? notificationResult.data : []);
+      setUnreadNotificationCount(Number.isFinite(notificationResult?.unreadCount) ? notificationResult.unreadCount : 0);
+      setNotificationError("");
+    } else {
+      setNotificationError(notificationResult.error);
+    }
     const freshTelemetry = Object.fromEntries(telemetryResults.filter(x => x.latest).map(x => [x.deviceId, x.latest]));
     const freshHistory = Object.fromEntries(telemetryResults.filter(x => x.history !== null).map(x => [x.deviceId, x.history]));
     setTelemetryByDevice(previous => ({ ...previous, ...freshTelemetry }));
@@ -413,6 +442,11 @@ export default function HomeScreen() {
     setDevices([]);
     devicesRef.current = [];
     setLocations([]);
+    setNotifications([]);
+    setUnreadNotificationCount(0);
+    setNotificationError("");
+    setIncidents([]);
+    setTickets([]);
   };
 
   const createLocations = async () => {
@@ -1191,6 +1225,51 @@ export default function HomeScreen() {
     } finally { setBusy(false); }
   };
 
+  const markNotificationRead = async (item: NotificationItem) => {
+    if (item.readAt) return;
+    try {
+      const result = await request(`/notifications/${encodeURIComponent(item._id)}/read`, token, {
+        method: "POST", body: JSON.stringify({})
+      });
+      const readAt = result?.data?.readAt || new Date().toISOString();
+      setNotifications(previous => previous.map(n => n._id === item._id ? { ...n, readAt } : n));
+      setUnreadNotificationCount(previous => Math.max(0, previous - 1));
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not mark notification as read");
+      throw e;
+    }
+  };
+
+  const markAllNotificationsRead = async () => {
+    setBusy(true); setError(""); setMessage("");
+    try {
+      await request("/notifications/read-all", token, { method: "POST", body: JSON.stringify({}) });
+      const now = new Date().toISOString();
+      setNotifications(previous => previous.map(n => ({ ...n, readAt: n.readAt || now })));
+      setUnreadNotificationCount(0);
+      setMessage("All notifications marked as read.");
+    } catch (e) {
+      setError(e instanceof Error ? e.message : "Could not mark notifications as read");
+    } finally { setBusy(false); }
+  };
+
+  const openNotification = async (item: NotificationItem) => {
+    try {
+      await markNotificationRead(item);
+    } catch { return; }
+    if (item.resourceType === "INCIDENT") {
+      setTab("alerts");
+      const incident = incidents.find(x => x.incidentId === item.resourceId);
+      if (incident) await openIncident(incident);
+      else setError("The linked incident is not available in your current account scope.");
+      return;
+    }
+    setTab("maintenance");
+    const ticket = tickets.find(x => x.ticketId === item.resourceId);
+    if (ticket) await openTicket(ticket);
+    else setError("The linked work order is not available in your current account scope.");
+  };
+
   const submitReport = async () => {
     setBusy(true); setError(""); setMessage("");
     try {
@@ -1209,7 +1288,7 @@ export default function HomeScreen() {
       setReportTitle(""); setReportDescription("");
       await loadOperational(token);
       setMessage("Report submitted. It is recorded as a user report; sensor verification is not implied.");
-      setTab("alerts");
+      setTab("myReports");
     } catch (e) {
       setError(e instanceof Error ? e.message : "Could not submit report");
     } finally { setBusy(false); }
@@ -1245,6 +1324,13 @@ export default function HomeScreen() {
   const selectedMonitorDevice = devices.find(d => d.deviceId === monitorDeviceId) || null;
   const selectedMonitor = monitorDeviceId ? telemetryByDevice[monitorDeviceId] : null;
   const selectedHistory = monitorDeviceId ? historyByDevice[monitorDeviceId] || [] : [];
+  const myReports = useMemo(() => {
+    const currentUserId = String(user?.id || (user as any)?._id || "");
+    return incidents.filter(item =>
+      item.source === "MANUAL_REPORT" &&
+      String(item.reporterUserId || "") === currentUserId
+    );
+  }, [incidents, user]);
 
   const locationName = (id?: string | null) => {
     if (!id) return "Unassigned";
@@ -1255,6 +1341,27 @@ export default function HomeScreen() {
     if (typeof value !== "number" || !Number.isFinite(value)) return "No valid reading";
     return value.toFixed(2);
   };
+
+  // Sensor values are read only from the backend's named `readings` contract.
+  // Do not infer physical units from raw channel numbers.
+  const sensorReadings = (deviceId: string): Record<string, unknown> => {
+    const snapshot = telemetryByDevice[deviceId] as any;
+    const latest = snapshot?.latestTelemetry || snapshot;
+    return latest?.readings && typeof latest.readings === "object" ? latest.readings : {};
+  };
+  const sensorNumber = (deviceId: string, key: string, suffix: string) => {
+    const value = sensorReadings(deviceId)[key];
+    return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(1)}${suffix}` : "—";
+  };
+  const sensorState = (deviceId: string, key: string) => {
+    const value = sensorReadings(deviceId)[key];
+    if (typeof value === "boolean") return value ? "ACTIVE" : "CLEAR";
+    if (typeof value === "string" && value.trim()) return value.replaceAll("_", " ");
+    return "UNKNOWN";
+  };
+  const activeRoomNodes = devices.filter(d => d.deviceRole === "SENSING_NODE" && d.nodeType === "ROOM" && d.commissioningState === "ACTIVE");
+  const activeWaterNodes = devices.filter(d => d.deviceRole === "SENSING_NODE" && d.nodeType === "WATER" && d.commissioningState === "ACTIVE");
+  const activeGasIncidents = incidents.filter(i => !["RESOLVED", "CLOSED"].includes(i.status || "") && /gas|smoke|mq-?2|air.?quality/i.test(`${i.category || ""} ${i.title || ""} ${i.description || ""}`));
 
   const displayTime = (value?: string) => {
     if (!value) return "No timestamp available";
@@ -1327,8 +1434,9 @@ export default function HomeScreen() {
       <ScrollView horizontal showsHorizontalScrollIndicator={false} contentContainerStyle={s.tabs}>
         {([
           ["overview", "Overview"], ["spaces", "Rooms"], ["monitor", "Monitor"], ["alerts", "Alerts"],
-          ["report", "Report issue"], ["maintenance", "Maintenance"], ["devices", "Devices"],
-          ["locations", "Locations"], ["enroll", "Enroll"], ["ble", "Master BLE"], ["profile", "Profile"], ["washingDemo", "Washing Demo"]
+          ["notifications", `Notifications${unreadNotificationCount > 0 ? ` (${unreadNotificationCount})` : ""}`],
+          ["report", "Report issue"], ["myReports", "My reports"], ["maintenance", "Maintenance"], ["devices", "Devices"],
+          ["locations", "Locations"], ["enroll", "Enroll"], ["ble", "Master BLE"], ["profile", "Profile"], ["washingDemo", "Washing Machine"]
         ] as const).filter(([x]) => {
           const globalAdmin = user.role === "ADMIN" && user.scope?.global === true;
           if (["devices", "locations", "enroll", "ble"].includes(x)) return globalAdmin;
@@ -1373,6 +1481,45 @@ export default function HomeScreen() {
               <View style={s.stat}><Text style={s.statNum}>{operationalCounts.openIncidents}</Text><Text style={s.muted}>OPEN ISSUES</Text></View>
               <View style={s.stat}><Text style={s.statNum}>{operationalCounts.openTickets}</Text><Text style={s.muted}>WORK ORDERS</Text></View>
             </View>
+
+            <Text style={s.heading}>Live sensor overview</Text>
+            <Text style={s.small}>Named readings from active nodes only. Missing values remain unavailable.</Text>
+            <View style={s.card}>
+              <View style={s.row}><Text style={s.cardTitle}>Room environment</Text><Text style={s.eyebrow}>DHT · BACKEND READINGS</Text></View>
+              {activeRoomNodes.length === 0 ? <Text style={s.empty}>No active ROOM sensing nodes are registered.</Text> : activeRoomNodes.map(d => (
+                <View key={d.deviceId} style={s.sensorNode}>
+                  <View style={s.row}><Text style={s.cardTitle}>{locationName(d.locationId)}</Text><Text style={s.statusPill}>{d.status || "UNKNOWN"}</Text></View>
+                  <Text style={s.small}>{d.deviceId} · Updated {displayTime(telemetryByDevice[d.deviceId]?.latestTelemetry?.receivedAt || d.lastSeen)}</Text>
+                  <View style={s.sensorMetricRow}>
+                    <View style={s.sensorMetric}><Text style={s.sensorMetricLabel}>TEMPERATURE</Text><Text style={s.sensorMetricValue}>{sensorNumber(d.deviceId, "temperatureC", " °C")}</Text></View>
+                    <View style={s.sensorMetric}><Text style={s.sensorMetricLabel}>HUMIDITY</Text><Text style={s.sensorMetricValue}>{sensorNumber(d.deviceId, "humidityPct", " %")}</Text></View>
+                  </View>
+                </View>
+              ))}
+            </View>
+            <View style={s.card}>
+              <View style={s.row}><Text style={s.cardTitle}>Water system</Text><Text style={s.eyebrow}>FLOW · TANK · LEAK</Text></View>
+              {activeWaterNodes.length === 0 ? <Text style={s.empty}>No active WATER sensing nodes are registered.</Text> : activeWaterNodes.map(d => (
+                <View key={d.deviceId} style={s.sensorNode}>
+                  <View style={s.row}><Text style={s.cardTitle}>{locationName(d.locationId)}</Text><Text style={s.statusPill}>{d.status || "UNKNOWN"}</Text></View>
+                  <Text style={s.small}>{d.deviceId} · Updated {displayTime(telemetryByDevice[d.deviceId]?.latestTelemetry?.receivedAt || d.lastSeen)}</Text>
+                  <View style={s.sensorMetricRow}>
+                    <View style={s.sensorMetric}><Text style={s.sensorMetricLabel}>FLOW RATE</Text><Text style={s.sensorMetricValue}>{sensorNumber(d.deviceId, "flowRateLMin", " L/min")}</Text></View>
+                    <View style={s.sensorMetric}><Text style={s.sensorMetricLabel}>TOTAL VOLUME</Text><Text style={s.sensorMetricValue}>{sensorNumber(d.deviceId, "totalVolumeL", " L")}</Text></View>
+                  </View>
+                  <View style={s.row}><Text style={s.small}>Tank float</Text><Text style={s.pill}>{sensorState(d.deviceId, "tankFloatState")}</Text></View>
+                  <View style={s.row}><Text style={s.small}>Moisture / rain</Text><Text style={s.pill}>{sensorState(d.deviceId, "rainDetected")}</Text></View>
+                </View>
+              ))}
+              <Text style={s.small}>Float switch is a single-point state, not a tank percentage. Moisture input is shown as a state, not a calibrated moisture value.</Text>
+            </View>
+            <View style={[s.card, activeGasIncidents.length > 0 && s.alertCard]}>
+              <View style={s.row}><Text style={s.cardTitle}>Gas / smoke warnings</Text><Text style={activeGasIncidents.length > 0 ? s.dangerText : s.warningText}>{activeGasIncidents.length > 0 ? "ACTIVE CASE" : "STATUS UNKNOWN"}</Text></View>
+              <Text style={s.sensorGasCount}>{activeGasIncidents.length > 0 ? `${activeGasIncidents.length} active gas/smoke incident(s)` : "No active gas/smoke incident returned"}</Text>
+              {activeGasIncidents.slice(0, 3).map(i => <View key={i.incidentId} style={s.historyRow}><View style={{flex:1}}><Text style={s.cardTitle}>{i.title}</Text><Text style={s.small}>{locationName(i.locationId)} · {i.severity || "UNSPECIFIED"} · {i.status || "UNKNOWN"}</Text></View></View>)}
+              <Text style={s.small}>MQ-2 calibration is not present in the current telemetry contract. This screen does not convert raw ADC values into ppm, AQI, or warning thresholds. No active incident is not proof of safe air.</Text>
+            </View>
+
             <Text style={s.heading}>Connectivity health</Text>
             <View style={s.card}>
               <View style={s.row}><Text style={s.cardTitle}>Online</Text><Text style={s.goodText}>{operationalCounts.online}</Text></View>
@@ -1506,6 +1653,54 @@ export default function HomeScreen() {
               </View>
             ) : null}
             {incidents.length === 0 ? <Text style={s.empty}>No incident records are currently available.</Text> : null}
+          </>
+        ) : null}
+
+        {tab === "notifications" ? (
+          <>
+            <View style={s.row}>
+              <Text style={s.heading}>Notifications</Text>
+              <Text style={s.pill}>{unreadNotificationCount} unread</Text>
+            </View>
+            <Text style={s.muted}>Personal notifications issued by the Campus Guardian backend. The inbox refreshes with the operational data poll; push delivery is not enabled by this API.</Text>
+            {notificationError ? <Text style={s.warningText}>Notifications could not be refreshed: {notificationError}</Text> : null}
+            {unreadNotificationCount > 0 ? <Btn label={busy ? "Updating..." : "Mark all as read"} onPress={markAllNotificationsRead} disabled={busy} secondary /> : null}
+            {notifications.map(item => (
+              <Pressable key={item._id} onPress={() => openNotification(item)} style={[s.card, !item.readAt && s.selected]}>
+                <View style={s.row}>
+                  <Text style={s.cardTitle}>{item.title}</Text>
+                  <Text style={!item.readAt ? s.warningText : s.pill}>{item.readAt ? "READ" : "UNREAD"}</Text>
+                </View>
+                <Text style={s.muted}>{item.body}</Text>
+                <Text style={s.small}>{item.type.replace(/_/g, " ")} · {item.resourceType.replace(/_/g, " ")} · {displayTime(item.createdAt)}</Text>
+                <Text style={s.small}>Location: {locationName(item.locationId)} · Reference: {item.resourceId}</Text>
+                <Text style={s.link}>Open linked record →</Text>
+              </Pressable>
+            ))}
+            {notifications.length === 0 && !notificationError ? <Text style={s.empty}>No notifications have been issued for this account yet.</Text> : null}
+          </>
+        ) : null}
+
+        {tab === "myReports" ? (
+          <>
+            <View style={s.row}>
+              <Text style={s.heading}>My reports</Text>
+              <Btn label="Report an issue" onPress={() => setTab("report")} secondary />
+            </View>
+            <Text style={s.muted}>Reports submitted by your account. A report is a user observation, not proof that a sensor independently confirmed the issue.</Text>
+            {myReports.map(item => (
+              <Pressable key={item.incidentId} onPress={() => { setTab("alerts"); void openIncident(item); }} style={s.card}>
+                <View style={s.row}>
+                  <Text style={s.cardTitle}>{item.title}</Text>
+                  <Text style={item.severity === "CRITICAL" ? s.dangerText : item.severity === "HIGH" || item.severity === "WARNING" ? s.warningText : s.pill}>{item.severity || "UNSPECIFIED"}</Text>
+                </View>
+                <Text style={s.small}>{item.incidentId} · {item.category || "GENERAL"} · {item.status || "UNKNOWN"}</Text>
+                <Text style={s.muted}>{item.description || "No description supplied."}</Text>
+                <Text style={s.small}>Location: {locationName(item.locationId)} · Submitted: {displayTime(item.createdAt)}</Text>
+                <Text style={s.link}>View report status and timeline →</Text>
+              </Pressable>
+            ))}
+            {myReports.length === 0 ? <Text style={s.empty}>You have not submitted any reports, or no personal reports are available in the current API response.</Text> : null}
           </>
         ) : null}
 
@@ -2000,18 +2195,30 @@ export default function HomeScreen() {
 const s = StyleSheet.create({
   safe: {
     flex: 1,
-    backgroundColor: "#0B1220"
+    backgroundColor: "#08111F"
   },
   center: {
     flex: 1,
     justifyContent: "center",
-    padding: 24
+    alignSelf: "center",
+    width: "100%",
+    maxWidth: 520,
+    paddingHorizontal: 22,
+    paddingVertical: 28,
+    gap: 14
   },
   header: {
-    padding: 20,
+    width: "100%",
+    maxWidth: 820,
+    alignSelf: "center",
+    paddingHorizontal: 20,
+    paddingTop: 14,
+    paddingBottom: 12,
     flexDirection: "row",
+    flexWrap: "wrap",
     justifyContent: "space-between",
-    alignItems: "center"
+    alignItems: "center",
+    gap: 12
   },
   title: {
     fontSize: 25,
@@ -2024,17 +2231,19 @@ const s = StyleSheet.create({
   },
   tabs: {
     flexDirection: "row",
-    paddingHorizontal: 10,
-    gap: 6,
-    paddingBottom: 8
+    paddingHorizontal: 16,
+    paddingTop: 4,
+    paddingBottom: 12,
+    gap: 8,
+    alignItems: "center"
   },
-  heroCard: { backgroundColor: "#173B36", borderRadius: 16, padding: 18, gap: 8 },
+  heroCard: { backgroundColor: "#12352F", borderColor: "#24584D", borderWidth: 1, borderRadius: 20, padding: 20, gap: 10 },
   eyebrow: { color: "#65D6AD", fontSize: 10, fontWeight: "800", letterSpacing: 1.4 },
   heroTitle: { color: "#FFFFFF", fontSize: 24, fontWeight: "800" },
   goodText: { color: "#65D6AD", fontWeight: "800" },
   warningText: { color: "#F6C76B", fontWeight: "800" },
   dangerText: { color: "#FF8585", fontWeight: "800" },
-  channelCard: { flex: 1, minWidth: 100, backgroundColor: "#172338", padding: 12, borderRadius: 12, gap: 6 },
+  channelCard: { flex: 1, minWidth: 120, backgroundColor: "#142338", borderColor: "#263B54", borderWidth: 1, padding: 14, borderRadius: 15, gap: 7 },
   channelLabel: { color: "#9BAABD", fontSize: 10, fontWeight: "800" },
   channelValue: { color: "#FFFFFF", fontSize: 19, fontWeight: "800" },
   deviceChips: { gap: 8, paddingVertical: 6 },
@@ -2045,15 +2254,19 @@ const s = StyleSheet.create({
   locationOption: { backgroundColor: "#101B2B", padding: 12, borderRadius: 9, gap: 4 },
   tab: {
     flex: 0,
-    minWidth: 82,
-    paddingHorizontal: 12,
-    paddingVertical: 12,
-    borderRadius: 9,
+    minWidth: 88,
+    paddingHorizontal: 15,
+    paddingVertical: 11,
+    borderRadius: 13,
     alignItems: "center",
-    backgroundColor: "#172338"
+    justifyContent: "center",
+    backgroundColor: "#142238",
+    borderWidth: 1,
+    borderColor: "#22364F"
   },
   tabOn: {
-    backgroundColor: "#1E493F"
+    backgroundColor: "#17483D",
+    borderColor: "#3D9A7D"
   },
   tabText: {
     color: "#9BAABD",
@@ -2064,19 +2277,31 @@ const s = StyleSheet.create({
     color: "#65D6AD"
   },
   content: {
-    padding: 18,
-    paddingBottom: 40,
-    gap: 14
+    width: "100%",
+    maxWidth: 820,
+    alignSelf: "center",
+    paddingHorizontal: 16,
+    paddingTop: 12,
+    paddingBottom: 48,
+    gap: 16
   },
   stats: {
     flexDirection: "row",
-    gap: 10
+    flexWrap: "wrap",
+    gap: 10,
+    width: "100%"
   },
   stat: {
-    flex: 1,
-    backgroundColor: "#172338",
-    padding: 16,
-    borderRadius: 12
+    flexGrow: 1,
+    flexBasis: 88,
+    minWidth: 88,
+    backgroundColor: "#142338",
+    borderColor: "#263B54",
+    borderWidth: 1,
+    paddingHorizontal: 13,
+    paddingVertical: 15,
+    borderRadius: 16,
+    gap: 5
   },
   statNum: {
     color: "#FFFFFF",
@@ -2084,16 +2309,20 @@ const s = StyleSheet.create({
     fontWeight: "800"
   },
   heading: {
-    color: "#FFFFFF",
+    color: "#F4F8FC",
     fontSize: 19,
-    fontWeight: "700",
-    marginTop: 8
+    fontWeight: "800",
+    marginTop: 8,
+    letterSpacing: -0.25
   },
   card: {
-    backgroundColor: "#172338",
-    borderRadius: 12,
-    padding: 16,
-    gap: 10
+    width: "100%",
+    backgroundColor: "#111F32",
+    borderColor: "#263B54",
+    borderWidth: 1,
+    borderRadius: 18,
+    padding: 15,
+    gap: 12
   },
   selected: {
     borderWidth: 1,
@@ -2115,24 +2344,30 @@ const s = StyleSheet.create({
   },
   row: {
     flexDirection: "row",
+    flexWrap: "wrap",
     justifyContent: "space-between",
     alignItems: "center",
     gap: 8
   },
   input: {
-    backgroundColor: "#172338",
+    width: "100%",
+    backgroundColor: "#111F32",
     borderWidth: 1,
-    borderColor: "#2A3B54",
-    borderRadius: 9,
-    padding: 13,
-    color: "#FFFFFF"
+    borderColor: "#30445E",
+    borderRadius: 13,
+    paddingHorizontal: 15,
+    paddingVertical: 14,
+    color: "#FFFFFF",
+    fontSize: 15
   },
   btn: {
-    backgroundColor: "#247A61",
-    borderRadius: 9,
-    padding: 14,
+    backgroundColor: "#218568",
+    borderRadius: 13,
+    paddingHorizontal: 18,
+    paddingVertical: 15,
     alignItems: "center",
-    justifyContent: "center"
+    justifyContent: "center",
+    minHeight: 50
   },
   btnSecondary: {
     backgroundColor: "#25364E"
@@ -2158,5 +2393,13 @@ const s = StyleSheet.create({
   empty: {
     color: "#9BAABD",
     padding: 15
-  }
+  },
+  sensorNode: { width: "100%", backgroundColor: "#0D1A2B", borderColor: "#2B405A", borderWidth: 1, borderRadius: 15, padding: 13, gap: 10, marginTop: 10 },
+  statusPill: { color: "#8CE1B5", backgroundColor: "#102D28", overflow: "hidden", borderRadius: 20, paddingHorizontal: 9, paddingVertical: 5, fontSize: 9, fontWeight: "800" },
+  sensorMetricRow: { flexDirection: "row", flexWrap: "wrap", gap: 9, width: "100%" },
+  sensorMetric: { flexGrow: 1, flexBasis: 112, minWidth: 0, backgroundColor: "#172A40", borderColor: "#2A405A", borderWidth: 1, borderRadius: 12, padding: 12, gap: 6 },
+  sensorMetricLabel: { color: "#91A7BC", fontSize: 9, fontWeight: "800", letterSpacing: 0.8 },
+  sensorMetricValue: { color: "#F1F6FB", fontSize: 19, fontWeight: "800", flexShrink: 1 },
+  sensorGasCount: { color: "#EEF4FB", fontSize: 17, fontWeight: "800" },
+  alertCard: { borderColor: "#8D424A", backgroundColor: "#281D29" }
 });

@@ -8,7 +8,32 @@ import { API, API_ORIGIN, apiRequest } from "../services/api";
 import { NAV, statuses, ticketStatuses } from "../lib/types";
 import type { User, Device, Location, Incident, Ticket, Frame, Page } from "../lib/types";
 import { age, fmt, locName } from "../lib/format";
+
 import { Metric, Badge, Empty, Panel, TrendBars } from "../components/common";
+
+function telemetryReading(device: Device, key: string): unknown {
+  const telemetry = device.latestTelemetry;
+  if (!telemetry || typeof telemetry !== "object") return undefined;
+  // Current MQTT telemetry stores named readings at the top level; the
+  // authenticated runtime-frame path stores raw channel values separately.
+  // Never reinterpret channel1/2/3 as temperature, humidity or gas units.
+  const readings = (telemetry as any).readings;
+  if (readings && typeof readings === "object" && key in readings) return readings[key];
+  return Object.prototype.hasOwnProperty.call(telemetry, key) ? (telemetry as any)[key] : undefined;
+}
+
+function displayReading(device: Device, key: string, suffix = ""): string {
+  const value = telemetryReading(device, key);
+  if (typeof value !== "number" || !Number.isFinite(value)) return "—";
+  return `${value.toFixed(1)}${suffix}`;
+}
+
+function displayState(device: Device, key: string): string {
+  const value = telemetryReading(device, key);
+  if (typeof value === "boolean") return value ? "ACTIVE" : "CLEAR";
+  if (typeof value === "string" && value.trim()) return value.replaceAll("_", " ");
+  return "UNKNOWN";
+}
 
 export default function HomePage() {
   const [token,setToken]=useState("");
@@ -26,6 +51,9 @@ export default function HomePage() {
   const [notifications,setNotifications]=useState<any[]>([]);
   const [unreadNotifications,setUnreadNotifications]=useState(0);
   const [notificationsOpen,setNotificationsOpen]=useState(false);
+  const [desktopPermission,setDesktopPermission]=useState<NotificationPermission>("default");
+  const desktopPermissionRef=useRef<NotificationPermission>("default");
+  const lastDesktopNotificationRef=useRef<string>("");
   const [health,setHealth]=useState<any>(null);
   const [selectedDevice,setSelectedDevice]=useState<Device|null>(null);
   const [selectedLocationId,setSelectedLocationId]=useState("");
@@ -54,6 +82,12 @@ export default function HomePage() {
   const [invitations,setInvitations]=useState<any[]>([]);
   const [accounts,setAccounts]=useState<any[]>([]);
   const [inviteToken,setInviteToken]=useState("");
+  const [reportTitle,setReportTitle]=useState("");
+  const [reportDescription,setReportDescription]=useState("");
+  const [reportCategory,setReportCategory]=useState("GENERAL");
+  const [reportSeverity,setReportSeverity]=useState("WARNING");
+  const [reportLocationId,setReportLocationId]=useState("");
+  const [reportDeviceId,setReportDeviceId]=useState("");
   const socketRef=useRef<Socket|null>(null);
   const subscriptionRef=useRef<{locations:string[];devices:string[]}>({locations:[],devices:[]});
   const tokenRef=useRef("");
@@ -77,8 +111,13 @@ export default function HomePage() {
     if(!tokenRef.current)return;
     if(!quiet)setLoading(true);
     try {
+      // Residents are explicitly forbidden from the maintenance endpoint.
+      // Do not let that expected 403 take down their entire dashboard.
+      const ticketRequest = user?.role === "RESIDENT"
+        ? Promise.resolve({ data: [] })
+        : api("/maintenance/tickets?limit=100");
       const [d,l,i,t,h]=await Promise.all([
-        api("/devices"),api("/devices/locations"),api("/incidents?limit=100"),api("/maintenance/tickets?limit=100"),api("/devices/health/summary")
+        api("/devices"),api("/devices/locations"),api("/incidents?limit=100"),ticketRequest,api("/devices/health/summary")
       ]);
       setDevices(Array.isArray(d?.data)?d.data:[]);
       setLocations(Array.isArray(l?.data)?l.data:[]);
@@ -94,7 +133,7 @@ export default function HomePage() {
       setError("");
     } catch(e){setConnection("offline");setError(e instanceof Error?e.message:"Unable to load campus data");}
     finally{if(!quiet)setLoading(false);}
-  },[api,loadNotifications]);
+  },[api,loadNotifications,user?.role]);
 
   const restore = useCallback(async()=>{
     try{
@@ -107,6 +146,30 @@ export default function HomePage() {
       if(me.ok){const u=await me.json();setUser(u.data);}
     }catch{/* Login screen remains available when no refresh session exists. */}
   },[]);
+  useEffect(()=>{
+    if(typeof window!=="undefined" && "Notification" in window) {
+      desktopPermissionRef.current=window.Notification.permission;
+      setDesktopPermission(window.Notification.permission);
+    }
+  },[]);
+  const enableDesktopNotifications=async()=>{
+    if(typeof window==="undefined" || !("Notification" in window)){
+      setNotice("Desktop notifications are not supported by this browser.");
+      return;
+    }
+    try{
+      const permission=await window.Notification.requestPermission();
+      desktopPermissionRef.current=permission;
+      setDesktopPermission(permission);
+      setNotice(permission==="granted"
+        ?"Desktop alerts enabled for this browser while the dashboard is open."
+        :permission==="denied"
+          ?"Desktop notifications are blocked in browser settings."
+          :"Desktop notification permission was not granted.");
+    }catch{
+      setNotice("Could not request desktop notification permission.");
+    }
+  };
   useEffect(()=>{void restore();},[restore]);
   useEffect(()=>{if(token)void load();},[token,load]);
   useEffect(()=>{
@@ -124,7 +187,19 @@ export default function HomePage() {
     socket.on("disconnect",()=>setConnection("polling"));
     const events=["telemetry.updated","device.online","device.offline","incident.created","incident.updated","ticket.updated","configuration.updated"];
     events.forEach(event=>socket.on(event,()=>void load(true)));
-    socket.on("notification.created",()=>void loadNotifications());
+    socket.on("notification.created",(event:any)=>{
+      void loadNotifications();
+      if(desktopPermissionRef.current!=="granted" || typeof window==="undefined" || !("Notification" in window))return;
+      const notification=event?.data?.notification||event?.data||event?.notification||event;
+      const title=typeof notification?.title==="string" ? notification.title : "Campus Guardian alert";
+      const body=typeof notification?.body==="string" ? notification.body
+        : typeof notification?.message==="string" ? notification.message : "";
+      if(!body)return;
+      const key=String(notification?._id||notification?.notificationId||notification?.eventId||`${title}:${body}`);
+      if(lastDesktopNotificationRef.current===key)return;
+      lastDesktopNotificationRef.current=key;
+      try{new window.Notification(title,{body,tag:key});}catch{/* In-app notification centre remains available. */}
+    });
     return()=>{socket.disconnect();socketRef.current=null;};
   },[token,user,load,loadNotifications]);
 
@@ -141,6 +216,36 @@ export default function HomePage() {
     finally{setBusy(false);}
   };
   const logout=async()=>{try{await api("/auth/logout",{method:"POST"});}catch{}tokenRef.current="";setToken("");setUser(null);setDevices([]);setLocations([]);setIncidents([]);setTickets([]);setNotifications([]);setUnreadNotifications(0);socketRef.current?.disconnect();};
+
+  const submitIssueReport=async()=>{
+    const location=locations.find(l=>l.locationId===reportLocationId);
+    if(!location){setError("Select the location where the issue occurred.");return;}
+    if(reportTitle.trim().length<4||reportDescription.trim().length<8){setError("Title must be at least 4 characters and description at least 8 characters.");return;}
+    let siteId=location.siteId||"";
+    let ancestor:Location|undefined=location;
+    const visited=new Set<string>();
+    while(!siteId&&ancestor?.parentLocationId&&!visited.has(ancestor.locationId)){
+      visited.add(ancestor.locationId);
+      ancestor=locations.find(x=>x.locationId===ancestor?.parentLocationId);
+      if(ancestor?.type==="SITE")siteId=ancestor.locationId;
+    }
+    if(!siteId){setError("This location has no site association in the backend. Fix the location hierarchy before reporting against it.");return;}
+    const linkedDevice=reportDeviceId?devices.find(d=>d.deviceId===reportDeviceId):undefined;
+    if(reportDeviceId&&(!linkedDevice||linkedDevice.locationId!==location.locationId)){setError("The selected device is not assigned to the selected location.");return;}
+    setBusy(true);setError("");
+    try{
+      const body:any={title:reportTitle.trim(),description:reportDescription.trim(),category:reportCategory,severity:reportSeverity,locationId:location.locationId,siteId,isSimulated:false};
+      if(location.buildingId)body.buildingId=location.buildingId;
+      if(location.floorId)body.floorId=location.floorId;
+      if(linkedDevice)body.deviceId=linkedDevice.deviceId;
+      const result=await api("/reports",{method:"POST",body:JSON.stringify(body)});
+      setReportTitle("");setReportDescription("");setReportDeviceId("");
+      setNotice(result?.message||"Issue report submitted. It is recorded as user-reported; sensor verification is not implied.");
+      await load(true);
+      if(result?.data){setSelectedIncident(result.data);setPage("Incidents");}
+    }catch(e){setError(e instanceof Error?e.message:"Could not submit issue report");}
+    finally{setBusy(false);}
+  };
 
   const loadAccounts=async()=>{try{const [a,i]=await Promise.all([api("/accounts/users"),api("/accounts/invitations")]);setAccounts(Array.isArray(a?.data)?a.data:[]);setInvitations(Array.isArray(i?.data)?i.data:[]);}catch(e){setError(e instanceof Error?e.message:"Could not load account administration");}};
   const createInvitation=async()=>{if(!accountEmail.trim()||!accountName.trim()||!accountLocation){setError("Email, display name and assigned room/location are required.");return;}setBusy(true);setError("");try{const r=await api("/accounts/invitations",{method:"POST",body:JSON.stringify({email:accountEmail.trim(),displayName:accountName.trim(),role:accountRole,scope:{global:false,siteIds:[],buildingIds:[],floorIds:[],locationIds:[accountLocation]}})});setInviteToken(r?.data?.token||"");setAccountEmail("");setAccountName("");await loadAccounts();setNotice("Invitation created. Copy the one-time token and deliver it through your approved institutional channel.");}catch(e){setError(e instanceof Error?e.message:"Could not create invitation");}finally{setBusy(false);}};
@@ -216,6 +321,10 @@ export default function HomePage() {
   const filteredTickets=useMemo(()=>tickets.filter(t=>(filterTicketStatus==="ALL"||t.status===filterTicketStatus)&&(`${t.title} ${t.ticketId} ${t.locationId}`).toLowerCase().includes(search.toLowerCase())),[tickets,filterTicketStatus,search]);
   const counts=useMemo(()=>({total:devices.length,online:devices.filter(d=>d.status==="ONLINE").length,stale:devices.filter(d=>d.status==="STALE").length,offline:devices.filter(d=>d.status==="OFFLINE").length,critical:incidents.filter(i=>i.severity==="CRITICAL"&&!["RESOLVED","CLOSED"].includes(i.status)).length,warning:incidents.filter(i=>["WARNING","HIGH"].includes(i.severity)&&!["RESOLVED","CLOSED"].includes(i.status)).length,openTickets:tickets.filter(t=>!["RESOLVED","CLOSED"].includes(t.status)).length}),[devices,incidents,tickets]);
   const activeIncidents=incidents.filter(i=>!["RESOLVED","CLOSED"].includes(i.status));
+  const roomNodes=devices.filter(d=>d.deviceRole==="SENSING_NODE"&&d.nodeType==="ROOM");
+  const waterNodes=devices.filter(d=>d.deviceRole==="SENSING_NODE"&&d.nodeType==="WATER"&&d.commissioningState==="ACTIVE");
+  const gasSmokeIncidents=activeIncidents.filter(i=>/gas|smoke|mq-?2|air.?quality/i.test(`${i.category||""} ${i.title||""} ${i.description||""}`))
+    .sort((a,b)=>({CRITICAL:0,HIGH:1,WARNING:2,INFO:3}[a.severity as "CRITICAL"|"HIGH"|"WARNING"|"INFO"]??4)-({CRITICAL:0,HIGH:1,WARNING:2,INFO:3}[b.severity as "CRITICAL"|"HIGH"|"WARNING"|"INFO"]??4));
   const incidentTrend=useMemo(()=>Array.from({length:7},(_,offset)=>{const day=new Date();day.setHours(0,0,0,0);day.setDate(day.getDate()-(6-offset));const next=new Date(day);next.setDate(next.getDate()+1);return {label:day.toLocaleDateString(undefined,{weekday:"short"}),value:incidents.filter(i=>{const d=new Date(i.createdAt);return d>=day&&d<next;}).length};}),[incidents]);
   const lastUpdated=useMemo(()=>{const times=[...devices.map(d=>d.lastSeen),...incidents.map(i=>i.updatedAt||i.createdAt)].filter(Boolean).map(x=>new Date(x as string).getTime());return times.length?new Date(Math.max(...times)).toLocaleString():"No backend timestamp returned";},[devices,incidents]);
 
@@ -230,17 +339,59 @@ export default function HomePage() {
 
   return <main className="shell">
     <aside className="sidebar"><div className="brandRow"><div className="brandMark">CG</div><div><b>Campus Guardian</b><small>INFRASTRUCTURE OPERATIONS</small></div></div>
-      {NAV.map(group=><div className="navGroup" key={group.group}><span className="navGroupTitle">{group.group}</span>{group.items.filter(item=>(item!=="Settings"||globalAdmin)&&(item!=="Accounts"||canManage)).map(item=><button key={item} className={`navItem ${page===item?"active":""}`} onClick={()=>setPage(item)}><i/>{item}</button>)}</div>)}
+      {NAV.map(group=><div className="navGroup" key={group.group}><span className="navGroupTitle">{group.group}</span>{group.items.filter(item=>(item!=="Settings"||globalAdmin)&&(item!=="Accounts"||canManage)&&(item!=="Maintenance"||user.role!=="RESIDENT")).map(item=><button key={item} className={`navItem ${page===item?"active":""}`} onClick={()=>setPage(item)}><i/>{item}</button>)}</div>)}
       <div className="sidebarFoot"><span className={`connectionDot ${connection}`}/>{connection==="live"?"SOCKET CONNECTED":connection==="polling"?"POLLING FALLBACK":connection==="offline"?"OFFLINE":"CONNECTING"}<small>Last data: {lastUpdated}</small></div>
     </aside>
     <section className="main">
-      <header className="topbar"><div><span className="breadcrumb">CAMPUS / {page.toUpperCase()}</span><h1>{pageTitle[page]}</h1></div><div className="topActions"><label className="searchBox">⌕ <input placeholder="Search incidents, devices…" value={search} onChange={e=>setSearch(e.target.value)}/></label><button className="ghost notificationBell" onClick={()=>{setNotificationsOpen(v=>!v);if(!notificationsOpen)void loadNotifications();}}>♢ Notifications {unreadNotifications>0&&<b>{unreadNotifications>99?"99+":unreadNotifications}</b>}</button><span className="userChip">{user.displayName||user.email}<small>{user.role}</small></span><button className="ghost" onClick={()=>void load()}>↻ Refresh</button><button className="ghost" onClick={logout}>Sign out</button></div></header>
+      <header className="topbar"><div><span className="breadcrumb">CAMPUS / {page.toUpperCase()}</span><h1>{pageTitle[page]}</h1></div><div className="topActions"><label className="searchBox">⌕ <input placeholder="Search incidents, devices…" value={search} onChange={e=>setSearch(e.target.value)}/></label><button className="ghost notificationBell" onClick={()=>{setNotificationsOpen(v=>!v);if(!notificationsOpen)void loadNotifications();}}>♢ Notifications {unreadNotifications>0&&<b>{unreadNotifications>99?"99+":unreadNotifications}</b>}</button><button className="ghost desktopAlertButton" onClick={()=>void enableDesktopNotifications()} disabled={desktopPermission==="granted"} title="Browser notifications require permission and the dashboard tab to remain open">{desktopPermission==="granted"?"Desktop alerts on":"Enable desktop alerts"}</button><span className="userChip">{user.displayName||user.email}<small>{user.role}</small></span><button className="ghost" onClick={()=>void load()}>↻ Refresh</button><button className="ghost" onClick={logout}>Sign out</button></div></header>
       {notificationsOpen&&<section className="notificationPanel"><div className="notificationPanelHead"><b>Notifications</b><div><small>{unreadNotifications} unread</small><button className="textButton" onClick={()=>void markAllNotificationsRead()} disabled={unreadNotifications===0}>Mark all read</button><button className="textButton" onClick={()=>setNotificationsOpen(false)}>Close</button></div></div>{notifications.length===0?<p className="muted">No notifications yet.</p>:notifications.map(n=><button key={n._id} className={`notificationItem ${n.readAt?"read":"unread"}`} onClick={()=>void openNotification(n)}><span><b>{n.title}</b><small>{n.body}</small><small>{fmt(n.createdAt)} · {n.resourceId}</small></span>{!n.readAt&&<i/>}</button>)}</section>}
       <div className="pageIntro"><div><span className="eyebrow">SENSE · UNDERSTAND · PREDICT · ACT</span><h2>{page==="Dashboard"?"See what needs attention.":pageTitle[page]}</h2><p>Backend-authoritative operational state · No fabricated health scores or sensor units.</p></div><span className="dataStamp">{connection==="live"?"REALTIME CONNECTED":"REST REFRESH"} · {lastUpdated}</span></div>
       {error&&<div className="errorBox">{error}<button onClick={()=>void load()}>Retry</button></div>}{notice&&<div className="noticeBox">{notice}<button onClick={()=>setNotice("")}>Dismiss</button></div>}
       {loading?<div className="loadingBar">Loading campus data…</div>:null}
 
-      {page==="Dashboard"&&<><div className="metricGrid"><Metric label="REGISTERED DEVICES" value={counts.total} note={`${counts.online} online · ${counts.stale} stale · ${counts.offline} offline`}/><Metric label="CRITICAL INCIDENTS" value={counts.critical} note="Unresolved backend incidents"/><Metric label="WARNINGS / HIGH" value={counts.warning} note="Unresolved backend incidents"/><Metric label="OPEN WORK ORDERS" value={counts.openTickets} note="Not resolved or closed"/></div>
+      {page==="Dashboard"&&<>
+        <div className="metricGrid">
+          <Metric label="REGISTERED DEVICES" value={counts.total} note={`${counts.online} online · ${counts.stale} stale · ${counts.offline} offline`}/>
+          <Metric label="CRITICAL INCIDENTS" value={counts.critical} note="Unresolved backend incidents"/>
+          <Metric label="WARNINGS / HIGH" value={counts.warning} note="Unresolved backend incidents"/>
+          <Metric label="OPEN WORK ORDERS" value={counts.openTickets} note="Not resolved or closed"/>
+        </div>
+        <div className="sensorOverviewGrid">
+          <Panel title="Room environment" eyebrow="DHT11 · LATEST BACKEND READINGS">
+            {roomNodes.length===0?<Empty title="No room nodes registered" detail="Room temperature and humidity appear when active room-node telemetry is available."/>:
+              <div className="sensorNodeList">{roomNodes.map(d=><article className="sensorNodeCard" key={d.deviceId}>
+                <div className="sensorNodeHead"><div><b>{locName(d.locationId,locations)}</b><small>{d.deviceId}</small></div><Badge value={d.status}/></div>
+                <div className="sensorValues">
+                  <div><small>TEMPERATURE</small><strong>{displayReading(d,"temperatureC"," °C")}</strong></div>
+                  <div><small>HUMIDITY</small><strong>{displayReading(d,"humidityPct"," %")}</strong></div>
+                </div>
+                <small className="sensorFreshness">{d.status==="STALE"||d.status==="OFFLINE"?"Last valid report ":"Updated "}{age(d.lastSeen)}</small>
+              </article>)}</div>}
+          </Panel>
+          <Panel title="Water system" eyebrow="FLOW · VOLUME · POINT STATES">
+            {waterNodes.length===0?<Empty title="No active water nodes" detail="Water telemetry is shown only for ACTIVE WATER-profile nodes."/>:
+              <div className="sensorNodeList">{waterNodes.map(d=><article className="sensorNodeCard" key={d.deviceId}>
+                <div className="sensorNodeHead"><div><b>{locName(d.locationId,locations)}</b><small>{d.deviceId}</small></div><Badge value={d.status}/></div>
+                <div className="sensorValues waterValues">
+                  <div><small>FLOW RATE</small><strong>{displayReading(d,"flowRateLMin"," L/min")}</strong></div>
+                  <div><small>TOTAL VOLUME</small><strong>{displayReading(d,"totalVolumeL"," L")}</strong></div>
+                </div>
+                <div className="waterStates"><span>Tank float <b>{displayState(d,"tankFloatState")}</b></span><span>Moisture <b>{displayState(d,"rainDetected")}</b></span></div>
+                <small className="sensorFreshness">Updated {age(d.lastSeen)} · Float switch is a single-point state, not a percentage.</small>
+              </article>)}</div>}
+          </Panel>
+          <Panel title="Gas / smoke warnings" eyebrow="MQ SENSOR · BACKEND-CLASSIFIED EVENTS">
+            <div className={`gasStatusBlock ${gasSmokeIncidents.length?"hasGasIncident":"gasUnknown"}`}>
+              <span className="gasStatusMark">{gasSmokeIncidents.length?"!":"?"}</span>
+              <div><small>ACTIVE GAS / SMOKE CASES</small><strong>{gasSmokeIncidents.length?gasSmokeIncidents.length:"No active case"}</strong></div>
+              {gasSmokeIncidents.length>0&&<Badge value={gasSmokeIncidents[0].severity}/>}
+            </div>
+            {gasSmokeIncidents.length>0?gasSmokeIncidents.slice(0,3).map(i=><button className="listRow" key={i.incidentId} onClick={()=>void openIncident(i)}>
+              <span><b>{i.title}</b><small>{locName(i.locationId,locations)} · {fmt(i.createdAt)}</small></span><Badge value={i.status}/>
+            </button>):<p className="muted gasDisclaimer">No active gas/smoke incident has been returned by the backend. This is not proof that the air is normal.</p>}
+            <div className="calibrationNotice"><b>Calibration requirement</b><span>The dashboard will show warning severity from backend-classified gas/smoke incidents. The current telemetry contract does not expose an MQ-2 calibrated status or calibration record, so no ADC-to-warning conversion or AQI score is invented here.</span></div>
+          </Panel>
+        </div>
         <div className="twoCol">
           <Panel title="Campus locations" eyebrow="SITE STRUCTURE">
             <div className="locationGrid">
@@ -304,9 +455,27 @@ export default function HomePage() {
 
       {page==="History"&&<Panel title="Operational history" eyebrow="PERSISTED EVENTS"><div className="filterRow"><select value={range} onChange={e=>setRange(Number(e.target.value))}><option value={24}>Last 24 hours</option><option value={168}>Last 7 days</option><option value={720}>Last 30 days</option></select></div><div className="timeline">{[...incidents.map(i=>({kind:"INCIDENT",id:i.incidentId,title:i.title,status:i.status,at:i.updatedAt||i.createdAt,locationId:i.locationId,open:()=>void openIncident(i)})),...tickets.map(t=>({kind:"MAINTENANCE",id:t.ticketId,title:t.title,status:t.status,at:t.updatedAt||t.createdAt,locationId:t.locationId,open:()=>void openTicket(t)})),...devices.filter(d=>d.lastSeen).map(d=>({kind:"DEVICE",id:d.deviceId,title:"Device last seen",status:d.status||"UNKNOWN",at:d.lastSeen as string,locationId:d.locationId||"",open:()=>void openDevice(d)}))].filter(e=>Date.now()-new Date(e.at).getTime()<=range*3600000).sort((a,b)=>new Date(b.at).getTime()-new Date(a.at).getTime()).slice(0,100).map((e,i)=><div key={`${e.kind}-${e.id}-${i}`}><i/><section><b>{e.kind} · {e.title}</b><small>{e.id} · {locName(e.locationId,locations)} · {fmt(e.at)}</small><button className="textButton" onClick={e.open}>Open record →</button></section></div>)}</div></Panel>}
 
-      {page==="Reports"&&<Panel title="Operational report export" eyebrow="CURRENT API DATA"><p className="muted">Export the currently loaded, scope-filtered incident, device and maintenance records. This is a data extract, not a scheduled or audited report engine.</p><div className="actionRow"><button className="primary" onClick={()=>{const rows=[...incidents.map(i=>({recordType:"INCIDENT",id:i.incidentId,title:i.title,status:i.status,severity:i.severity,locationId:i.locationId,createdAt:i.createdAt})),...tickets.map(t=>({recordType:"MAINTENANCE",id:t.ticketId,title:t.title,status:t.status,severity:t.priority,locationId:t.locationId,createdAt:t.createdAt}))];const keys=["recordType","id","title","status","severity","locationId","createdAt"];const csv=[keys.join(","),...rows.map(r=>keys.map(k=>JSON.stringify((r as any)[k]??"")).join(","))].join("\n");const url=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));const a=document.createElement("a");a.href=url;a.download="campus-guardian-operational-export.csv";a.click();URL.revokeObjectURL(url);}}>Export incidents + work orders CSV</button></div><small>Data is limited to what the current API endpoints return (up to 100 incidents and 100 work orders).</small></Panel>}
+      {page==="Reports"&&<>
+        <Panel title="Report an issue" eyebrow="USER-REPORTED · BACKEND RECORDED">
+          <p className="muted">Submit a maintenance or campus issue. Reports are recorded as user-reported; submission does not imply sensor verification.</p>
+          <div className="formGrid">
+            <label>Issue title<input value={reportTitle} onChange={e=>setReportTitle(e.target.value)} maxLength={160} placeholder="e.g. Water leakage near Room 204"/></label>
+            <label>Category<select value={reportCategory} onChange={e=>setReportCategory(e.target.value)}><option value="GENERAL">General</option><option value="WATER">Water</option><option value="ENVIRONMENT">Environment / gas / smoke</option><option value="DEVICE">Device / sensor</option><option value="ELECTRICAL">Electrical</option></select></label>
+            <label>Severity<select value={reportSeverity} onChange={e=>setReportSeverity(e.target.value)}><option value="INFO">Information</option><option value="WARNING">Warning</option><option value="HIGH">High</option><option value="CRITICAL">Critical</option></select></label>
+            <label>Location<select value={reportLocationId} onChange={e=>{setReportLocationId(e.target.value);setReportDeviceId("");}}><option value="">Select location</option>{locations.filter(l=>["ROOM","UTILITY_AREA"].includes(l.type)).map(l=><option key={l.locationId} value={l.locationId}>{l.name} · {l.locationId}</option>)}</select></label>
+            <label>Related device (optional)<select value={reportDeviceId} onChange={e=>setReportDeviceId(e.target.value)}><option value="">No specific device</option>{devices.filter(d=>d.locationId===reportLocationId).map(d=><option key={d.deviceId} value={d.deviceId}>{d.deviceId}</option>)}</select></label>
+            <label className="wideField">Description<textarea value={reportDescription} onChange={e=>setReportDescription(e.target.value)} rows={4} maxLength={4000} placeholder="Describe what happened, where it is, and any relevant details."/></label>
+          </div>
+          <div className="actionRow"><button className="primary" disabled={busy||!reportLocationId||reportTitle.trim().length<4||reportDescription.trim().length<8} onClick={()=>void submitIssueReport()}>{busy?"Submitting…":"Submit issue report"}</button></div>
+        </Panel>
+        <Panel title={user.role==="RESIDENT"?"My reported issues":"Reported issues in your scope"} eyebrow="BACKEND INCIDENT RECORDS">
+          {incidents.filter(i=>i.source==="MANUAL_REPORT").length===0?<Empty title="No submitted issue reports" detail="Reports submitted through this form will appear here after the backend accepts them."/>:
+            <div className="tableWrap"><table><thead><tr><th>Issue</th><th>Location</th><th>Severity</th><th>Status</th><th>Reported</th><th/></tr></thead><tbody>{incidents.filter(i=>i.source==="MANUAL_REPORT").map(i=><tr key={i.incidentId}><td><b>{i.title}</b><small>{i.incidentId}</small></td><td>{locName(i.locationId,locations)}</td><td><Badge value={i.severity}/></td><td><Badge value={i.status}/></td><td>{fmt(i.createdAt)}</td><td><button className="textButton" onClick={()=>void openIncident(i)}>Track →</button></td></tr>)}</tbody></table></div>}
+        </Panel>
+        {canManage&&<Panel title="Operational report export" eyebrow="CURRENT API DATA"><p className="muted">Export the currently loaded, scope-filtered incident, device and maintenance records. This is a data extract, not a scheduled or audited report engine.</p><div className="actionRow"><button className="primary" onClick={()=>{const rows=[...incidents.map(i=>({recordType:"INCIDENT",id:i.incidentId,title:i.title,status:i.status,severity:i.severity,locationId:i.locationId,createdAt:i.createdAt})),...tickets.map(t=>({recordType:"MAINTENANCE",id:t.ticketId,title:t.title,status:t.status,severity:t.priority,locationId:t.locationId,createdAt:t.createdAt}))];const keys=["recordType","id","title","status","severity","locationId","createdAt"];const csv=[keys.join(","),...rows.map(r=>keys.map(k=>JSON.stringify((r as any)[k]??"")).join(","))].join("\n");const url=URL.createObjectURL(new Blob([csv],{type:"text/csv"}));const a=document.createElement("a");a.href=url;a.download="campus-guardian-operational-export.csv";a.click();URL.revokeObjectURL(url);}}>Export incidents + work orders CSV</button></div><small>Data is limited to what the current API endpoints return (up to 100 incidents and 100 work orders).</small></Panel>}
+      </>}
 
-      {page==="Accounts"&&canManage&&<><div className="twoCol"><Panel title="Create invitation" eyebrow="ADMIN-CONTROLLED REGISTRATION"><label>Email<input type="email" value={accountEmail} onChange={e=>setAccountEmail(e.target.value)} placeholder="resident@example.edu"/></label><label>Display name<input value={accountName} onChange={e=>setAccountName(e.target.value)} placeholder="Resident name"/></label><label>Role<select value={accountRole} onChange={e=>setAccountRole(e.target.value)}><option value="RESIDENT">Resident</option><option value="MAINTENANCE_WORKER">Maintenance worker</option>{globalAdmin&&<><option value="MANAGER">Manager / Warden</option><option value="ADMIN">Administrator</option></>}</select></label><label>Assigned room / location<select value={accountLocation} onChange={e=>setAccountLocation(e.target.value)}><option value="">Select location</option>{locations.filter(l=>l.type==="ROOM"||accountRole!=="RESIDENT").map(l=><option key={l.locationId} value={l.locationId}>{l.name} · {l.locationId}</option>)}</select></label><button className="primary" disabled={busy} onClick={()=>void createInvitation()}>Create invitation</button>{inviteToken&&<div className="noticeBox"><b>One-time invitation token</b><p className="mono">{inviteToken}</p><button className="ghost" onClick={()=>void navigator.clipboard?.writeText(inviteToken)}>Copy token</button><small>Share securely. This token is shown only once.</small></div>}</Panel><Panel title="Pending manual verification" eyebrow="ACCOUNT APPROVAL"><button className="ghost" onClick={()=>void loadAccounts()}>Refresh</button>{invitations.filter(i=>i.status==="PENDING_VERIFICATION").map(i=><div className="listRow" key={i._id}><div><b>{i.displayName}</b><small>{i.email} · {i.role}</small><small>{i.scope?.locationIds?.join(", ")}</small></div><button className="primary" onClick={()=>void verifyInvitation(i._id,"APPROVE")} disabled={busy}>Approve</button><button className="ghost" onClick={()=>void verifyInvitation(i._id,"REJECT")} disabled={busy}>Reject</button></div>)}{!invitations.some(i=>i.status==="PENDING_VERIFICATION")&&<Empty title="No pending verifications" text="Accepted invitations will appear here for manual identity verification."/>}</Panel></div><Panel title="User directory" eyebrow="ACCOUNT STATUS"><button className="ghost" onClick={()=>void loadAccounts()}>Refresh users</button>{accounts.map(a=><div className="listRow" key={a._id}><div><b>{a.displayName}</b><small>{a.email} · {a.role} · {a.status}</small><small>{a.scope?.locationIds?.join(", ")||"No location scope"}</small></div>{a.status==="ACTIVE"?<button className="ghost" onClick={()=>void setAccountEnabled(a._id,false)}>Disable</button>:<button className="primary" onClick={()=>void setAccountEnabled(a._id,true)}>Enable</button>}</div>)}</Panel></>}
+      {page==="Accounts"&&canManage&&<><div className="twoCol"><Panel title="Create invitation" eyebrow="ADMIN-CONTROLLED REGISTRATION"><label>Email<input type="email" value={accountEmail} onChange={e=>setAccountEmail(e.target.value)} placeholder="resident@example.edu"/></label><label>Display name<input value={accountName} onChange={e=>setAccountName(e.target.value)} placeholder="Resident name"/></label><label>Role<select value={accountRole} onChange={e=>setAccountRole(e.target.value)}><option value="RESIDENT">Resident</option><option value="MAINTENANCE_WORKER">Maintenance worker</option>{globalAdmin&&<><option value="MANAGER">Manager / Warden</option><option value="ADMIN">Administrator</option></>}</select></label><label>Assigned room / location<select value={accountLocation} onChange={e=>setAccountLocation(e.target.value)}><option value="">Select location</option>{locations.filter(l=>l.type==="ROOM"||accountRole!=="RESIDENT").map(l=><option key={l.locationId} value={l.locationId}>{l.name} · {l.locationId}</option>)}</select></label><button className="primary" disabled={busy} onClick={()=>void createInvitation()}>Create invitation</button>{inviteToken&&<div className="noticeBox"><b>One-time invitation token</b><p className="mono">{inviteToken}</p><button className="ghost" onClick={()=>void navigator.clipboard?.writeText(inviteToken)}>Copy token</button><small>Share securely. This token is shown only once.</small></div>}</Panel><Panel title="Pending manual verification" eyebrow="ACCOUNT APPROVAL"><button className="ghost" onClick={()=>void loadAccounts()}>Refresh</button>{invitations.filter(i=>i.status==="PENDING_VERIFICATION").map(i=><div className="listRow" key={i._id}><div><b>{i.displayName}</b><small>{i.email} · {i.role}</small><small>{i.scope?.locationIds?.join(", ")}</small></div><button className="primary" onClick={()=>void verifyInvitation(i._id,"APPROVE")} disabled={busy}>Approve</button><button className="ghost" onClick={()=>void verifyInvitation(i._id,"REJECT")} disabled={busy}>Reject</button></div>)}{!invitations.some(i=>i.status==="PENDING_VERIFICATION")&&<Empty title="No pending verifications" detail="Accepted invitations will appear here for manual identity verification."/>}</Panel></div><Panel title="User directory" eyebrow="ACCOUNT STATUS"><button className="ghost" onClick={()=>void loadAccounts()}>Refresh users</button>{accounts.map(a=><div className="listRow" key={a._id}><div><b>{a.displayName}</b><small>{a.email} · {a.role} · {a.status}</small><small>{a.scope?.locationIds?.join(", ")||"No location scope"}</small></div>{a.status==="ACTIVE"?<button className="ghost" onClick={()=>void setAccountEnabled(a._id,false)}>Disable</button>:<button className="primary" onClick={()=>void setAccountEnabled(a._id,true)}>Enable</button>}</div>)}</Panel></>}
       {page==="Settings"&&<><Panel title="Account & permissions" eyebrow="AUTHENTICATED SESSION"><div className="settingsGrid"><div><small>DISPLAY NAME</small><b>{user.displayName||"—"}</b></div><div><small>EMAIL</small><b>{user.email}</b></div><div><small>ROLE</small><b>{user.role}</b></div><div><small>GLOBAL ADMIN</small><b>{user.scope?.global?"Yes":"No"}</b></div><div><small>SITE SCOPE</small><b>{user.scope?.siteIds?.join(", ")||"None listed"}</b></div><div><small>LOCATION SCOPE</small><b>{user.scope?.locationIds?.join(", ")||"None listed"}</b></div></div><p className="muted">Authorization is enforced by the backend. Navigation visibility is not a security boundary. Profile editing and password changes are not exposed by the supplied API, so this page does not simulate those actions.</p></Panel><Panel title="Active sessions" eyebrow="SECURITY"><button className="ghost" onClick={()=>void loadSessions()}>Load sessions</button><button className="ghost" onClick={()=>void revokeOtherSessions()} disabled={busy}>Sign out all sessions</button>{sessions.map(session=><div className="settingsGrid" key={session.sessionId}><div><small>SESSION</small><b>{session.current?"Current session":"Other session"}</b></div><div><small>CREATED</small><b>{fmt(session.createdAt)}</b></div><div><small>EXPIRES</small><b>{fmt(session.expiresAt)}</b></div>{!session.current&&<button className="ghost" onClick={()=>void revokeSessionById(session.sessionId)}>Revoke</button>}</div>)}</Panel><Panel title="Connection & data integrity" eyebrow="SYSTEM STATUS"><p>API: {API}</p><p>Realtime: {connection}</p><p>Last data timestamp: {lastUpdated}</p><p>Current data source: authenticated backend endpoints</p><p>Sensor semantics: raw channels remain unmapped unless defined by a device contract.</p></Panel></>}
     </section>
   </main>;
